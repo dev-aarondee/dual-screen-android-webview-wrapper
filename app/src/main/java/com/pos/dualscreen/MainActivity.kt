@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
@@ -51,6 +52,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var mainWebView: WebView
     private var printerBridge: NativePrinterBridge? = null
+    /** Printing, exports, links, NFC, uploads, camera, location and share for the POS page. */
+    private var webBridge: PosWebBridge? = null
     private lateinit var displayManager: DisplayManager
     private var customerPresentation: CustomerPresentation? = null
     private var overlayPromptShown = false
@@ -85,7 +88,9 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
+        webBridge = PosWebBridge(this) { mainUrl() }
         mainWebView = createCashierWebView()
+        webBridge?.attach(mainWebView)
         // Bluetooth/USB receipt printing (WebView has no Web Bluetooth or WebUSB).
         printerBridge = NativePrinterBridge(this) { mainUrl() }.also { it.attach(mainWebView) }
         setContentView(mainWebView)
@@ -125,11 +130,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         enterImmersive()
         mainWebView.onResume()
+        webBridge?.onResume()
         maybePromptOverlayPermission()
         refreshPresentation()
     }
 
     override fun onPause() {
+        webBridge?.onPause()
         mainWebView.onPause()
         CookieManager.getInstance().flush()
         super.onPause()
@@ -154,6 +161,8 @@ class MainActivity : ComponentActivity() {
         dismissPresentation()
         printerBridge?.destroy()
         printerBridge = null
+        webBridge?.destroy()
+        webBridge = null
         destroyWebView(mainWebView)
         super.onDestroy()
     }
@@ -227,6 +236,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reloadBothScreens() {
+        webBridge?.attach(mainWebView) // the cashier URL (and so the trusted site) may have changed
         mainWebView.loadUrl(mainUrl())
         val presentation = customerPresentation
         if (presentation != null) presentation.load(effectiveCustomerUrl()) else refreshPresentation()
@@ -393,8 +403,12 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- WebView setup
 
-    private fun createCashierWebView(): WebView =
-        createWebView(this, onGone = { mainHandler.post { recoverCashier() } }) { url -> onCashierUrlChanged(url) }
+    private fun createCashierWebView(): WebView = createWebView(
+        this,
+        onGone = { mainHandler.post { recoverCashier() } },
+        chromeClient = webBridge?.chromeClient(),
+        onPageStarted = { webBridge?.onPageStarted() },
+    ) { url -> onCashierUrlChanged(url) }
 
     /**
      * The cashier page's renderer died (crash, or Android reclaimed it while the app was in the
@@ -408,6 +422,7 @@ class MainActivity : ComponentActivity() {
         val old = mainWebView
         mainWebView = createCashierWebView()
         printerBridge?.attach(mainWebView)
+        webBridge?.attach(mainWebView)
         setContentView(mainWebView)
         enterImmersive()
         destroyWebView(old)
@@ -419,6 +434,8 @@ class MainActivity : ComponentActivity() {
         context: Context,
         customerScreen: Boolean = false,
         onGone: (() -> Unit)? = null,
+        chromeClient: WebChromeClient? = null,
+        onPageStarted: (() -> Unit)? = null,
         onUrlChanged: ((String) -> Unit)? = null,
     ): WebView = WebView(context).apply {
         layoutParams = ViewGroup.LayoutParams(
@@ -438,6 +455,9 @@ class MainActivity : ComponentActivity() {
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             javaScriptCanOpenWindowsAutomatically = true
+            // A popup (window.open, target=_blank) becomes a separate window the app handles,
+            // instead of replacing this page with a blank (black) one.
+            setSupportMultipleWindows(true)
             loadWithOverviewMode = true
             useWideViewPort = true
             setSupportZoom(false)
@@ -451,8 +471,16 @@ class MainActivity : ComponentActivity() {
             setAcceptThirdPartyCookies(webView, true)
         }
 
-        webChromeClient = WebChromeClient()
+        webChromeClient = chromeClient ?: object : WebChromeClient() {
+            // The customer screen opens no popups; the page stays as it is.
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message) = false
+        }
         webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                onPageStarted?.invoke()
+            }
+
             // Fires for full loads and SPA pushState navigations alike.
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
