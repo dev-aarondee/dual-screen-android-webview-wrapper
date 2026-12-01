@@ -184,7 +184,7 @@ class PosWebBridge(
     }
 
     /** Tells the page what the app can do and whether NFC is on (again whenever NFC is switched). */
-    private fun sendInfo() = emit(
+    private fun sendInfo(): Unit = emit(
         JSONObject()
             .put("type", "info")
             .put("app", "ultrapos-dualscreen")
@@ -421,7 +421,7 @@ class PosWebBridge(
     }
 
     private fun pickedUris(resultCode: Int, data: Intent?, photo: Uri?): Array<Uri>? {
-        if (resultCode != ComponentActivity.RESULT_OK) return null
+        if (resultCode != android.app.Activity.RESULT_OK) return null
         val picked = buildList {
             data?.clipData?.let { clip -> for (i in 0 until clip.itemCount) add(clip.getItemAt(i).uri) }
             if (isEmpty()) data?.data?.let { add(it) }
