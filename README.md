@@ -83,6 +83,28 @@ existing **Bluetooth** and **USB** printer settings and every print button keep 
 - If the built-in printer doesn't show in the USB list, it is wired as a serial port, not USB, and
   needs the terminal maker's printer SDK. Tell us the model.
 
+## Everything else the POS pages do (1.0.9)
+
+A plain Android WebView can't print a page, save a file, open a popup or share. Before 1.0.9, pages that
+printed (payslips, hotel folios, delivery slips, reports) replaced the cashier screen with a black page.
+The app now speaks the same channel as the POS's own Android app (`window.UltraPosAndroid`), and fills
+in the rest:
+
+| On the POS page | In the app |
+|---|---|
+| Print button, auto-print, "Print" popups | Android's print screen (pick a printer, or Save as PDF); the POS page stays |
+| Export (PDF, CSV, Excel, picture) | Saved to **Downloads** and opened |
+| Links that open a new tab / another site | Opened in the browser; the POS and its cart stay put |
+| Upload a file or photo | Android's file picker, with the camera for photo inputs |
+| Barcode scanner, attendance photo | Camera (Android asks once) |
+| Check-in location | Location (Android asks once) |
+| Share | Android's share sheet |
+| NFC cards (read, write) | The terminal's NFC reader, if it has one |
+| File download links | Android's downloader, into **Downloads** |
+
+Only pages from the cashier URL's own site get these. While Android's print, camera or share screen is
+open, the app counts as "left", so the customer screen goes dark until the cashier is back.
+
 ## No internet
 
 The POS web app keeps its own offline copy, so once it has opened one time it works offline. On a
@@ -134,4 +156,6 @@ app/build.gradle.kts                              minSdk 30, target/compile 34
 app/src/main/AndroidManifest.xml
 app/src/main/java/com/pos/dualscreen/MainActivity.kt
 app/src/main/java/com/pos/dualscreen/NativePrinterBridge.kt   USB + Bluetooth printing for the page
+app/src/main/java/com/pos/dualscreen/PosWebBridge.kt          print, save, links, share, uploads, camera, location
+app/src/main/java/com/pos/dualscreen/NfcBridge.kt             NFC card read and write
 ```
