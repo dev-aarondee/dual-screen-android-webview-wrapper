@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -248,7 +250,7 @@ class MainActivity : ComponentActivity() {
      * (myenterprisex SecondScreenPage, fed by the cashier tab through shared localStorage).
      */
     private fun onCashierUrlChanged(url: String) {
-        if (url.startsWith("http")) lastCashierUrl = url
+        if (isPosUrl(url)) lastCashierUrl = url
         val derived = secondScreenUrlFor(url) ?: return
         if (derived == autoCustomerUrl) return
         autoCustomerUrl = derived
@@ -494,7 +496,17 @@ class MainActivity : ComponentActivity() {
                 val url = request.url?.toString() ?: return
                 if (!request.isForMainFrame || !url.startsWith("http")) return
                 Log.w(TAG, "Could not load $url: ${error.errorCode} ${error.description}")
-                view.loadDataWithBaseURL(null, offlinePageHtml(url, customerScreen), "text/html", "utf-8", null)
+                if (!customerScreen && !isPosUrl(url)) {
+                    // A link to another site (a file download, a payment page) failed inside the POS
+                    // screen. Open it in the browser and bring the POS back, instead of a page that
+                    // keeps retrying that link (1.0.8 got stuck on "Please connect to the internet").
+                    openInBrowser(url)
+                    view.loadUrl(lastCashierUrl ?: mainUrl())
+                    return
+                }
+                // Online but the POS didn't load: say what went wrong instead of "connect to the internet".
+                val problem = if (hasInternet()) "${error.description} (${error.errorCode})" else null
+                view.loadDataWithBaseURL(null, offlinePageHtml(url, customerScreen, problem), "text/html", "utf-8", null)
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -538,6 +550,27 @@ class MainActivity : ComponentActivity() {
         WindowInsetsControllerCompat(window, view).apply {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    /** True for pages of the cashier URL's own site (the POS), false for any other site. */
+    private fun isPosUrl(url: String): Boolean {
+        val origin = PosWebBridge.originOf(url) ?: return false
+        return origin == PosWebBridge.originOf(mainUrl())
+    }
+
+    private fun hasInternet(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun openInBrowser(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "No browser for $url", e)
         }
     }
 
@@ -590,9 +623,14 @@ class MainActivity : ComponentActivity() {
          * Shown when the POS can't load and nothing is saved on the terminal yet. It opens
          * [url] by itself once the connection is back. The customer screen gets a quiet line.
          */
-        fun offlinePageHtml(url: String, customerScreen: Boolean): String {
+        fun offlinePageHtml(url: String, customerScreen: Boolean, problem: String? = null): String {
             val body = if (customerScreen) {
                 "<h1 class=\"quiet\">Waiting for the internet…</h1>"
+            } else if (problem != null) {
+                "<h1>Ultra POS didn't open</h1>" +
+                    "<p>The terminal is online, but the POS page didn't load. This screen tries again by itself.</p>" +
+                    "<button onclick=\"retry()\">Try again</button>" +
+                    "<p class=\"why\">Reason: ${htmlEscape(problem)}</p>"
             } else {
                 "<h1>Please connect to the internet</h1>" +
                     "<p>Ultra POS needs the internet once to download your store's data. " +
@@ -608,15 +646,19 @@ html,body{margin:0;height:100%;background:#0b0b0c;color:#f2f2f2;font:16px/1.5 sa
 .w{height:100%;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;text-align:center}
 .c{max-width:520px}h1{font-size:24px;margin:0 0 12px}p{margin:0 0 12px;color:#c9c9cc}
 h1.quiet{font-size:18px;font-weight:400;color:#8a8a8e}
+p.why{margin-top:20px;font-size:13px;color:#8a8a8e}
 button{margin-top:12px;font:inherit;font-weight:600;padding:12px 28px;min-height:48px;border-radius:8px;border:0;background:#2563eb;color:#fff}
 </style></head><body><div class="w"><div class="c">$body</div></div>
 <script>
 var target=${jsString(url)};
 function retry(){location.replace(target);}
 window.addEventListener('online',function(){setTimeout(retry,1000);});
-setInterval(function(){if(navigator.onLine)retry();},15000);
+setInterval(function(){if(navigator.onLine)retry();},${if (problem != null) 10000 else 15000});
 </script></body></html>"""
         }
+
+        fun htmlEscape(s: String): String =
+            s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 
         /**
          * Adds a scheme when someone pastes a bare host: https:// for "system.caltiger.ai",

@@ -28,4 +28,13 @@ class OfflinePageTest {
         assertFalse(html.contains("</script><script>alert"))
         assertFalse(html.contains("\"</script>"))
     }
+
+    @Test
+    fun onlineButFailingSaysWhyInsteadOfConnect() {
+        val html = MainActivity.offlinePageHtml("https://system.caltiger.ai/", customerScreen = false, problem = "net::ERR_X <b> (-2)")
+        assertFalse(html.contains("Please connect to the internet"))
+        assertTrue(html.contains("Ultra POS didn't open"))
+        assertTrue(html.contains("Reason: net::ERR_X &lt;b&gt; (-2)"))
+        assertTrue(html.contains("Try again"))
+    }
 }
