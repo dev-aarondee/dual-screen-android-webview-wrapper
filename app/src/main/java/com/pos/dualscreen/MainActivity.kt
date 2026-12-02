@@ -478,6 +478,17 @@ class MainActivity : ComponentActivity() {
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message) = false
         }
         webViewClient = object : WebViewClient() {
+            /** True while a failed POS page is being reopened from the terminal's saved copy. */
+            private var fromSavedCopy = false
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                super.onPageFinished(view, url)
+                if (fromSavedCopy && url != null && url.startsWith("http")) {
+                    fromSavedCopy = false
+                    view.settings.cacheMode = WebSettings.LOAD_DEFAULT // later loads get fresh pages again
+                }
+            }
+
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 onPageStarted?.invoke()
@@ -504,6 +515,16 @@ class MainActivity : ComponentActivity() {
                     view.loadUrl(lastCashierUrl ?: mainUrl())
                     return
                 }
+                // The POS page didn't load: open the copy already saved on the terminal first.
+                // Only when there is none does the app show a message.
+                if (!fromSavedCopy) {
+                    fromSavedCopy = true
+                    view.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                    view.loadUrl(url)
+                    return
+                }
+                fromSavedCopy = false
+                view.settings.cacheMode = WebSettings.LOAD_DEFAULT
                 // Online but the POS didn't load: say what went wrong instead of "connect to the internet".
                 val problem = if (hasInternet()) "${error.description} (${error.errorCode})" else null
                 view.loadDataWithBaseURL(null, offlinePageHtml(url, customerScreen, problem), "text/html", "utf-8", null)
