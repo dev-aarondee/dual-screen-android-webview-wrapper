@@ -6,6 +6,14 @@ on:
       - "desktop/**"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Publish the installer as this GitHub release (e.g. desktop-v1.0.2); blank = build only"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -38,3 +46,13 @@ jobs:
           name: ultrapos-windows
           path: desktop/release/*.exe
           if-no-files-found: error
+
+      - name: Publish release
+        if: ${{ inputs.release_tag != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          VERSION="${TAG#desktop-v}"
+          gh release create "$TAG" release/*.exe --target "$GITHUB_SHA" --title "Ultra POS for Windows $VERSION" --notes-file ../.github/release-notes/$TAG.md
