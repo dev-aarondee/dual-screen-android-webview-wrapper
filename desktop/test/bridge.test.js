@@ -5,7 +5,7 @@ const { createBridge, isSerial, isBtAddress } = require('../src/bridge');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseComPorts, parseUsbDirect, serialWrite, explainSerialError, SERIAL_SEND_PS1, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1 } = require('../src/printers');
+const { parseComPorts, parseUsbDirect, serialWrite, explainSerialError, SERIAL_SESSION_PS1, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1 } = require('../src/printers');
 
 function fakeBackend(over = {}) {
   const jobs = [];
@@ -302,8 +302,9 @@ test('COM port failures are explained in plain words', () => {
   assert.doesNotMatch(explainSerialError('COM4', 'x'), /UNKNOWN/);
 });
 
-test('the COM send script uses SerialPort and reports one error line', () => {
-  assert.match(SERIAL_SEND_PS1, /System\.IO\.Ports\.SerialPort/);
-  assert.match(SERIAL_SEND_PS1, /ULTRAPOS-ERR: /);
-  assert.match(SERIAL_SEND_PS1, /exit 1/);
+test('the COM session script keeps SerialPort open and answers one line per job', () => {
+  assert.match(SERIAL_SESSION_PS1, /System\.IO\.Ports\.SerialPort/);
+  assert.match(SERIAL_SESSION_PS1, /WriteLine\('OK'\)/);
+  assert.match(SERIAL_SESSION_PS1, /'ERR REUSED '/);
+  assert.match(SERIAL_SESSION_PS1, /'CLOSE'/);
 });
