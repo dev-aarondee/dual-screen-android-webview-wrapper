@@ -185,7 +185,7 @@ test('the COM list script tells outgoing and incoming Bluetooth ports apart', ()
   assert.match(LIST_COM_PS1, /BTHPORT\\Parameters\\Devices/);
 });
 
-test('serial write sends every byte before closing the port', async () => {
+test('serial write sends every byte before closing the port (Mac/Linux serial devices)', { skip: process.platform === 'win32' }, async () => {
   const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ultrapos-com-')), 'COM9');
   fs.writeFileSync(f, '');
   await serialWrite(f, Buffer.from('\x1b@receipt\n'), { settleMs: 5, retryDelayMs: 5 });
