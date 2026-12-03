@@ -4,6 +4,8 @@ name: Emulator probe
 # (offline app files, product photos, store logo) installs and takes over inside the WebView.
 on:
   workflow_dispatch:
+  push:
+    branches: ["probe/**"]
 
 jobs:
   probe:
