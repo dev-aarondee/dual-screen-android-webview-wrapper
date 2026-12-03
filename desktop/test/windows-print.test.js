@@ -28,3 +28,8 @@ test('the direct USB script compiles and lists on Windows', { skip: !onWindows }
   assert.ok(Array.isArray(list));
   await assert.rejects(be.usbDirectWrite('usb:VID_FFFF&PID_FFFF', Buffer.from('x')), /plugged in/);
 });
+
+test('the COM send script runs on Windows and explains a missing port', { skip: !onWindows }, async () => {
+  const be = createBackend({ getPrinters: async () => [], pick: async () => null });
+  await assert.rejects(be.serialWrite('COM250', Buffer.from('x'), { settleMs: 5, retryDelayMs: 5 }), /COM250 isn't on this computer any more/);
+});

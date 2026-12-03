@@ -224,6 +224,7 @@ function parseComPorts(text) {
     if (bluetooth && /^0{12}$/.test(bt)) kind = 'bluetooth-incoming';
     const port = { path: p, name, kind };
     if (device) port.device = device;
+    if (kind === 'bluetooth' && /^[0-9A-F]{12}$/i.test(bt)) port.address = bt.toUpperCase();
     ports.push(port);
   }
   const rank = { bluetooth: 0, serial: 1, 'bluetooth-incoming': 2 };
@@ -286,13 +287,68 @@ async function usbDirectWrite(key, bytes) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function serialWrite(port, bytes, { settleMs = 1500 } = {}) {
-  // Opening a Bluetooth COM port makes Windows connect to the printer. Keep the port open
-  // a moment after writing: closing it at once can drop the link before the bytes go out.
-  const target = IS_WIN ? `\\\\.\\${port}` : port;
+// Sends a file's bytes to a COM port through .NET's SerialPort, the way Windows POS software
+// opens a Bluetooth printer's outgoing port (opening it is what makes Windows connect to the
+// printer). Any failure is written as one "ULTRAPOS-ERR: <Windows' message>" line on stderr.
+const SERIAL_SEND_PS1 = String.raw`
+param([Parameter(Mandatory=$true)][string]$Port, [Parameter(Mandatory=$true)][string]$File, [int]$SettleMs = 1500)
+$sp = $null
+try {
+  $bytes = [System.IO.File]::ReadAllBytes($File)
+  $sp = New-Object System.IO.Ports.SerialPort -ArgumentList $Port, 9600
+  $sp.Handshake = [System.IO.Ports.Handshake]::None
+  $sp.WriteTimeout = 20000
+  try { $sp.Open() } catch { throw ("open: " + $_.Exception.GetBaseException().Message) }
+  $off = 0
+  while ($off -lt $bytes.Length) {
+    $n = [Math]::Min(512, $bytes.Length - $off)
+    $sp.Write($bytes, $off, $n)
+    $off += $n
+  }
+  $sp.BaseStream.Flush()
+  # Closing at once can drop the Bluetooth link before the last bytes go out.
+  Start-Sleep -Milliseconds $SettleMs
+} catch {
+  [Console]::Error.WriteLine("ULTRAPOS-ERR: " + $_.Exception.GetBaseException().Message)
+  exit 1
+} finally {
+  if ($sp -ne $null) { try { if ($sp.IsOpen) { $sp.Close() } } catch {} ; $sp.Dispose() }
+}
+`;
+
+/**
+ * Pure. A COM-port failure in plain words. Windows' own reasons ("The semaphore timeout period
+ * has expired", libuv's "UNKNOWN") all mean the printer didn't answer.
+ */
+function explainSerialError(port, raw) {
+  const text = String((raw && raw.message) || raw || '');
+  const m = /ULTRAPOS-ERR:\s*(.*)/.exec(text);
+  const msg = (m ? m[1] : text).trim();
+  if (/semaphore|time(d)?\s?out|ETIMEDOUT|not functioning|element not found|not connected|not ready|UNKNOWN/i.test(msg)) {
+    return `The printer on ${port} didn't answer over Bluetooth. Turn it on, keep it near this computer, and make sure no phone or tablet is connected to it.`;
+  }
+  if (/access.*denied|in use|EBUSY|EACCES|EPERM/i.test(msg)) {
+    return `${port} is being used by another program (another Ultra POS window or a printer tool). Close it and try again.`;
+  }
+  if (/does not exist|cannot find|ENOENT|no such file/i.test(msg)) {
+    return `${port} isn't on this computer any more. Pair the printer again in Windows Bluetooth settings.`;
+  }
+  return `Couldn't reach the printer on ${port}: ${msg}`;
+}
+
+async function serialWriteOnce(port, bytes, settleMs) {
+  if (IS_WIN) {
+    const file = tempJobFile(bytes);
+    try {
+      await powershell('serial-send.ps1', SERIAL_SEND_PS1, ['-Port', port, '-File', file, '-SettleMs', String(settleMs)], 60_000);
+    } finally {
+      fs.rm(file, { force: true }, () => {});
+    }
+    return;
+  }
   let fh;
   try {
-    fh = await fs.promises.open(target, 'r+');
+    fh = await fs.promises.open(port, 'r+');
     let off = 0;
     while (off < bytes.length) {
       const { bytesWritten } = await fh.write(bytes, off, bytes.length - off);
@@ -300,10 +356,29 @@ async function serialWrite(port, bytes, { settleMs = 1500 } = {}) {
       off += bytesWritten;
     }
     await sleep(settleMs);
-  } catch (err) {
-    throw new Error(`Couldn't reach the printer on ${port}. Check it is on and paired. (${err.code || err.message})`);
   } finally {
     if (fh) await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * Sends bytes to a COM port (Windows) or a /dev serial device. A Bluetooth printer that was
+ * asleep often answers on the second try, so one retry follows a short pause.
+ */
+async function serialWrite(port, bytes, { settleMs = 1500, retryDelayMs = 2000 } = {}) {
+  const started = Date.now();
+  try {
+    await serialWriteOnce(port, bytes, settleMs);
+  } catch (first) {
+    // A slow failure already waited out Windows' Bluetooth timeout; a second one would
+    // outlast the POS's 60-second wait.
+    if (Date.now() - started > 15_000) throw new Error(explainSerialError(port, first));
+    await sleep(retryDelayMs);
+    try {
+      await serialWriteOnce(port, bytes, settleMs);
+    } catch (err) {
+      throw new Error(explainSerialError(port, err));
+    }
   }
 }
 
@@ -323,4 +398,4 @@ function createBackend({ getPrinters, pick }) {
   };
 }
 
-module.exports = { createBackend, parseComPorts, parseUsbDirect, serialWrite, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1 };
+module.exports = { createBackend, parseComPorts, parseUsbDirect, serialWrite, explainSerialError, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1, SERIAL_SEND_PS1 };
