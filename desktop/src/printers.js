@@ -291,7 +291,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Bluetooth printer's outgoing port (opening it is what makes Windows connect to the printer).
 // Connecting takes Windows 1 to 4 seconds, so the port stays open between receipts and only
 // closes after a quiet spell (or when Node sends CLOSE / closes stdin).
-// stdin:  one line per job, the path of a file holding the receipt's bytes.
+// stdin:  one line per job, the path of a file holding the receipt's bytes, or OPEN to only
+//         connect (the POS asks ahead of a sale or cash moment, so the drawer doesn't wait).
 // stdout: one line per job: "OK", or "ERR <Windows' message>" ("ERR REUSED <message>" when the
 //         port was already open: the link dropped since the last receipt, so connect again at once).
 const SERIAL_SESSION_PS1 = String.raw`
@@ -309,8 +310,9 @@ while ($true) {
   $line = [Console]::In.ReadLine()
   if ($line -eq $null -or $line -eq 'CLOSE') { break }
   $reused = ($sp -ne $null -and $sp.IsOpen)
+  $warm = ($line -eq 'OPEN')
   try {
-    $bytes = [System.IO.File]::ReadAllBytes($line)
+    if (-not $warm) { $bytes = [System.IO.File]::ReadAllBytes($line) }
     if (-not $reused) {
       Close-Port
       $sp = New-Object System.IO.Ports.SerialPort -ArgumentList $Port, 9600
@@ -318,13 +320,15 @@ while ($true) {
       $sp.WriteTimeout = 20000
       try { $sp.Open() } catch { throw ("open: " + $_.Exception.GetBaseException().Message) }
     }
-    $off = 0
-    while ($off -lt $bytes.Length) {
-      $n = [Math]::Min(512, $bytes.Length - $off)
-      $sp.Write($bytes, $off, $n)
-      $off += $n
+    if (-not $warm) {
+      $off = 0
+      while ($off -lt $bytes.Length) {
+        $n = [Math]::Min(512, $bytes.Length - $off)
+        $sp.Write($bytes, $off, $n)
+        $off += $n
+      }
+      $sp.BaseStream.Flush()
     }
-    $sp.BaseStream.Flush()
     [Console]::Out.WriteLine('OK')
   } catch {
     Close-Port
@@ -338,7 +342,9 @@ if ($sp -ne $null -and $sp.IsOpen) { Start-Sleep -Milliseconds 500 }
 Close-Port
 `;
 
-const SERIAL_IDLE_CLOSE_MS = 30_000;
+// A counter goes minutes between sales; closing after 30 s (1.0.3) made nearly every sale,
+// cash out and drawer kick connect again (3 to 10 s). Kept open while the store is busy.
+const SERIAL_IDLE_CLOSE_MS = 15 * 60_000;
 const sessions = new Map(); // port → {child, waiting, buf, idle, dead}
 
 function openSession(port) {
@@ -394,10 +400,20 @@ function closeSerialSessions() {
 
 /** One job through the port's open session. Rejects with err.reused = true when a kept-open link had dropped. */
 async function sessionSend(port, bytes, timeoutMs = 45_000) {
+  return sessionLine(port, tempJobFile(bytes), timeoutMs);
+}
+
+/** Connects the port's session now (no bytes sent), so the next print doesn't wait for it. */
+async function serialWarm(port) {
+  if (!IS_WIN) return;
+  await sessionLine(port, null, 30_000);
+}
+
+/** `file` null = OPEN (connect only). */
+async function sessionLine(port, file, timeoutMs) {
   let s = sessions.get(port);
   if (!s || s.dead) s = openSession(port);
   clearTimeout(s.idle);
-  const file = tempJobFile(bytes);
   try {
     const line = await new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -406,7 +422,7 @@ async function sessionSend(port, bytes, timeoutMs = 45_000) {
         s.child.kill();
       }, timeoutMs);
       s.waiting = (l) => { clearTimeout(timer); resolve(l); };
-      s.child.stdin.write(`${file}\n`);
+      s.child.stdin.write(`${file || 'OPEN'}\n`);
     });
     if (line === 'OK') return;
     const m = /^ERR(\s+REUSED)?\s*(.*)$/.exec(line);
@@ -414,7 +430,7 @@ async function sessionSend(port, bytes, timeoutMs = 45_000) {
     err.reused = !!(m && m[1]);
     throw err;
   } finally {
-    fs.rm(file, { force: true }, () => {});
+    if (file) fs.rm(file, { force: true }, () => {});
     if (!s.dead) {
       s.idle = setTimeout(() => closeSession(s), SERIAL_IDLE_CLOSE_MS);
       s.idle.unref(); // an open printer connection never keeps the app (or a test run) alive
@@ -500,8 +516,9 @@ function createBackend({ getPrinters, pick }) {
     usbDirectWrite,
     rawPrint,
     serialWrite,
+    serialWarm,
     pick,
   };
 }
 
-module.exports = { createBackend, parseComPorts, parseUsbDirect, serialWrite, explainSerialError, closeSerialSessions, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1, SERIAL_SESSION_PS1 };
+module.exports = { createBackend, parseComPorts, parseUsbDirect, serialWrite, serialWarm, SERIAL_IDLE_CLOSE_MS, explainSerialError, closeSerialSessions, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1, SERIAL_SESSION_PS1 };

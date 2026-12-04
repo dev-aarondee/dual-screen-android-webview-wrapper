@@ -73,6 +73,9 @@ class NativePrinterBridge(
     private val usbLinks = HashMap<String, UsbLink>()
     private val btLinks = HashMap<String, BluetoothSocket>()
 
+    /** Which RFCOMM socket each printer accepted last time (true = insecure), so a reconnect tries it first. */
+    private val btPrefs by lazy { activity.getSharedPreferences("printer_bt_socket", Context.MODE_PRIVATE) }
+
     // Touched only on the main thread.
     private val usbPermissionWaiters = HashMap<String, MutableList<(Boolean) -> Unit>>()
     private val btPermissionWaiters = mutableListOf<(Boolean) -> Unit>()
@@ -160,6 +163,7 @@ class NativePrinterBridge(
                     }
                     "bt.connect" -> btConnect(args, done)
                     "bt.write" -> btWrite(args, done)
+                    "bt.warm" -> btWarm(args, done)
                     "bt.close" -> io.execute {
                         btLinks.remove(args.optString("address"))?.let { closeQuietly(it) }
                         done.ok(JSONObject())
@@ -406,6 +410,27 @@ class NativePrinterBridge(
         }
     }
 
+    /**
+     * Opens the link ahead of the next print (POS screens call it when a sale or cash
+     * moment is coming), so the drawer and receipt don't wait for a Bluetooth connect.
+     * Never asks for anything: no permission prompt, no picker.
+     */
+    private fun btWarm(args: JSONObject, done: Reply) {
+        val address = args.optString("address")
+        val adapter = btAdapter
+        if (adapter == null || address.isBlank() || !hasBtPermission() || !safeEnabled(adapter)) return done.ok(JSONObject().put("warm", false))
+        io.execute {
+            try {
+                if (btLinks[address]?.isConnected != true) openBt(adapter.getRemoteDevice(address))
+                done.ok(JSONObject().put("warm", true))
+            } catch (e: Exception) {
+                done.ok(JSONObject().put("warm", false))
+            }
+        }
+    }
+
+    private fun safeEnabled(adapter: BluetoothAdapter): Boolean = try { adapter.isEnabled } catch (_: SecurityException) { false }
+
     /** io thread */
     @SuppressLint("MissingPermission")
     private fun openBt(device: BluetoothDevice): BluetoothSocket {
@@ -415,8 +440,10 @@ class NativePrinterBridge(
         } catch (_: SecurityException) {
         }
         var last: Exception? = null
-        // Secure first; many cheap printers only accept the insecure RFCOMM socket.
-        for (insecure in listOf(false, true)) {
+        // The kind this printer accepted last time first (a failed secure try costs seconds on
+        // cheap printers that only take the insecure socket); secure first when unknown.
+        val remembered = if (btPrefs.contains(device.address)) btPrefs.getBoolean(device.address, false) else null
+        for (insecure in PrinterKeys.socketOrder(remembered)) {
             val socket = try {
                 if (insecure) device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
                 else device.createRfcommSocketToServiceRecord(SPP_UUID)
@@ -427,6 +454,7 @@ class NativePrinterBridge(
             try {
                 socket.connect()
                 btLinks[device.address] = socket
+                if (remembered != insecure) btPrefs.edit().putBoolean(device.address, insecure).apply()
                 return socket
             } catch (e: Exception) {
                 last = e
@@ -443,6 +471,10 @@ class NativePrinterBridge(
     private fun btName(d: BluetoothDevice): String = safe { d.name }?.takeIf { it.isNotBlank() } ?: d.address
 
     /** main thread */
+    private fun hasBtPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
     private fun withBtPermission(then: (Boolean) -> Unit) {
         // Android 11 grants Bluetooth at install; 12+ asks at run time.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return then(true)
@@ -543,6 +575,10 @@ object PrinterKeys {
         val stored = parts.getOrNull(2).orEmpty()
         return stored.isEmpty() || serial.isNullOrEmpty() || stored == serial
     }
+
+    /** RFCOMM socket kinds to try, as "insecure?" flags: the one that worked last time first. */
+    fun socketOrder(rememberedInsecure: Boolean?): List<Boolean> =
+        if (rememberedInsecure == true) listOf(true, false) else listOf(false, true)
 
     /** [start, end) ranges of at most [size] bytes. */
     fun chunks(total: Int, size: Int): List<Pair<Int, Int>> =

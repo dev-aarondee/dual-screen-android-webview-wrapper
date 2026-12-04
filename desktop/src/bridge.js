@@ -101,20 +101,47 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
   const NOT_PAIRED = 'This Bluetooth printer isn\'t paired with this computer any more. Pair it in Windows Settings → Bluetooth & devices, then tap Pair Printer in the POS.';
   const PORT_MOVED = (port) => `Windows no longer uses ${port} for this printer (it gets a new port when it is paired again). In the POS tap Forget Printer, then Pair Printer and pick it again.`;
 
+  // The port each Bluetooth printer was last reached on. Listing ports runs PowerShell (a
+  // second or two), so it is only redone when a print to the known port fails.
+  const knownPort = new Map();
+
+  async function portForPrint(target) {
+    let port = knownPort.get(target) || await portFor(target, false);
+    if (!port) port = await portFor(target, true);
+    if (!port) throw new BridgeError('unreachable', NOT_PAIRED);
+    return port;
+  }
+
   async function serialTarget(target) {
     return async (bytes) => {
-      let port = await portFor(target, false);
-      if (!port) port = await portFor(target, true);
-      if (!port) throw new BridgeError('unreachable', NOT_PAIRED);
+      const port = await portForPrint(target);
       try {
         await backend.serialWrite(port, bytes);
+        knownPort.set(target, port);
       } catch (e) {
-        // Paired again since the list was cached: try the port it has now.
+        knownPort.delete(target);
+        // Paired again since the port was found: try the port it has now.
         const now = await portFor(target, true);
         if (!now || now === port) throw e;
         await backend.serialWrite(now, bytes);
+        knownPort.set(target, now);
       }
     };
+  }
+
+  /** bt.warm: connect the printer now so the next print doesn't wait. Never fails the POS. */
+  async function warm(target) {
+    if (!backend.serialWarm || !isBtAddress(target)) return { warm: false };
+    try {
+      await serial(async () => {
+        const port = await portForPrint(target);
+        await backend.serialWarm(port);
+        knownPort.set(target, port);
+      });
+      return { warm: true };
+    } catch (_) {
+      return { warm: false };
+    }
   }
 
   async function usbConnect(args) {
@@ -211,6 +238,8 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
         return btConnect(args);
       case 'bt.write':
         return write(String(args.address || ''), args);
+      case 'bt.warm':
+        return warm(String(args.address || ''));
       case 'bt.close':
         return {};
       default:

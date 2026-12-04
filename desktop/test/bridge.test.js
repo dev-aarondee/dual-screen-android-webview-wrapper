@@ -308,3 +308,39 @@ test('the COM session script keeps SerialPort open and answers one line per job'
   assert.match(SERIAL_SESSION_PS1, /'ERR REUSED '/);
   assert.match(SERIAL_SESSION_PS1, /'CLOSE'/);
 });
+
+test('a printed-to port is remembered: later prints don\'t list the COM ports again (1.0.4)', async () => {
+  const be = comBackend(GL_PC_REPAIRED);
+  const bridge = createBridge(be);
+  const address = 'bt:DC0D30A1B2C3';
+  await bridge.call('bt.write', JSON.stringify({ address, data: b64('one') }));
+  const lists = be.lists;
+  const realNow = Date.now;
+  Date.now = () => realNow() + 10 * 60_000; // well past the 60 s list cache
+  try {
+    await bridge.call('bt.write', JSON.stringify({ address, data: b64('two') }));
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(be.lists, lists);
+  assert.deepEqual(be.jobs, [['serial', 'COM4', 'one'], ['serial', 'COM4', 'two']]);
+});
+
+test('bt.warm connects the printer\'s port ahead of a print and never fails the POS', async () => {
+  const be = comBackend(GL_PC_REPAIRED);
+  const warmed = [];
+  be.serialWarm = async (port) => { warmed.push(port); };
+  const bridge = createBridge(be);
+  assert.deepEqual(parse(await bridge.call('bt.warm', JSON.stringify({ address: 'bt:DC0D30A1B2C3' }))), { ok: true, warm: true });
+  assert.deepEqual(warmed, ['COM4']);
+  be.serialWarm = async () => { throw new Error('no answer'); };
+  assert.deepEqual(parse(await bridge.call('bt.warm', JSON.stringify({ address: 'bt:DC0D30A1B2C3' }))), { ok: true, warm: false });
+  assert.deepEqual(parse(await bridge.call('bt.warm', JSON.stringify({ address: 'POS-80' }))), { ok: true, warm: false });
+  assert.equal(be.jobs.length, 0);
+});
+
+test('the session script can connect without printing (OPEN), and the link stays up between sales', () => {
+  const { SERIAL_IDLE_CLOSE_MS } = require('../src/printers');
+  assert.match(SERIAL_SESSION_PS1, /\$line -eq 'OPEN'/);
+  assert.ok(SERIAL_IDLE_CLOSE_MS >= 10 * 60_000);
+});
