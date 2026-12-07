@@ -52,13 +52,14 @@ import java.io.IOException
  *     print popups (payslips, hotel folios, delivery slips, tables, contracts…) and the hidden
  *     iframe prints. Without it those popups replaced the cashier screen with a black page.
  *   - saves exports (PDF, CSV, Excel, pictures) to Downloads and opens them;
- *   - opens other sites and new-tab pages in the browser, so the POS and its cart stay put;
+ *   - opens other sites in the browser; a new-tab page of the POS's own site (the kitchen display,
+ *     a storefront) opens in the cashier screen, signed in, and Back returns to the POS;
  *   - reads and writes NFC cards (NfcBridge) on terminals that have NFC.
  * - **navigator.share**, missing in a WebView: Android's share sheet (links, text, pictures).
  * - **File uploads** (`<input type=file>`), including "take a photo" inputs, which open the camera.
  * - **Camera** (barcode scanner, attendance photo) and **location** (check-in) for the POS only.
- * - **Popups** a page opens without going through the channel: http(s) pages go to the browser,
- *   a written print popup is printed; never the cashier screen.
+ * - **Popups** a page opens without going through the channel: a POS page opens in the cashier
+ *   screen, another site's page goes to the browser, a written print popup is printed.
  * - **Downloads** of ordinary file links, to Downloads.
  *
  * Only the cashier screen gets this, and only pages on the cashier URL's own origin may use the
@@ -67,6 +68,8 @@ import java.io.IOException
 class PosWebBridge(
     private val activity: ComponentActivity,
     private val cashierUrl: () -> String,
+    /** Loads a page of the POS's own site in the cashier screen. */
+    private val openInApp: (String) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     val nfc = NfcBridge(activity, ::emit, ::sendInfo)
@@ -177,7 +180,7 @@ class PosWebBridge(
             "write" -> nfc.requestWrite(m.optString("id"), m.optString("records"), m.optString("serial"))
             "print" -> print(m.optString("html"), m.optString("title"))
             "save" -> saveFile(m.optString("name"), m.optString("mime"), m.optString("data"))
-            "open" -> openOutside(m.optString("url"))
+            "open" -> openLink(m.optString("url"))
             "share" -> share(m)
             "nfcSettings" -> startFirst(Intent(Settings.ACTION_NFC_SETTINGS), Intent(Settings.ACTION_WIRELESS_SETTINGS))
         }
@@ -290,7 +293,16 @@ class PosWebBridge(
         }
     }
 
-    /** A page the POS opens in a new tab: the browser, so the POS page (and its cart) stays put. */
+    /**
+     * A page the POS opens in a new tab. Its own site (the kitchen display, a storefront) opens in
+     * the cashier screen: the browser has no POS sign-in and only showed the login page or a bare
+     * link. Back returns to the POS. Any other site goes to the browser.
+     */
+    private fun openLink(url: String) {
+        if (opensInApp(url, cashierUrl())) main.post { openInApp(url) } else openOutside(url)
+    }
+
+    /** Another site's page: the browser, so the POS page (and its cart) stays put. */
     fun openOutside(url: String) {
         val uri = Uri.parse(url)
         val scheme = uri.scheme?.lowercase() ?: return
@@ -457,7 +469,7 @@ class PosWebBridge(
         pop.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
                 if (r.url.scheme?.lowercase() in setOf("about", "javascript")) return false
-                openOutside(r.url.toString())
+                openLink(r.url.toString())
                 finish(false)
                 return true
             }
@@ -465,7 +477,7 @@ class PosWebBridge(
             override fun onPageStarted(v: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 if (url != null && !url.startsWith("about:") && !url.startsWith("javascript:")) {
                     v.stopLoading()
-                    openOutside(url)
+                    openLink(url)
                     finish(false)
                 }
             }
@@ -527,6 +539,12 @@ class PosWebBridge(
         }
 
         private fun defaultPort(scheme: String) = if (scheme == "https") 443 else 80
+
+        /** True for an http(s) page on the cashier URL's own site: it opens inside the app. */
+        fun opensInApp(url: String, cashierUrl: String): Boolean {
+            val origin = originOf(url) ?: return false
+            return origin == originOf(cashierUrl)
+        }
 
         /** A file name Android accepts: no path parts or reserved characters, never blank. */
         fun safeFileName(raw: String): String =

@@ -94,7 +94,8 @@ in the rest:
 |---|---|
 | Print button, auto-print, "Print" popups | Android's print screen (pick a printer, or Save as PDF); the POS page stays |
 | Export (PDF, CSV, Excel, picture) | Saved to **Downloads** and opened |
-| Links that open a new tab / another site | Opened in the browser; the POS and its cart stay put |
+| Links that open another site | Opened in the browser; the POS and its cart stay put |
+| New-tab pages of the POS itself (Settings → **Open kitchen display**, the storefront) | Opened in the app, still signed in; **Back** returns to the POS (1.0.11; before, they opened the browser, which showed a login page or a bare link) |
 | Upload a file or photo | Android's file picker, with the camera for photo inputs |
 | Barcode scanner, attendance photo | Camera (Android asks once) |
 | Check-in location | Location (Android asks once) |

@@ -1,6 +1,7 @@
 package com.pos.dualscreen
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,6 +21,20 @@ class PosWebBridgeTest {
         assertNull(PosWebBridge.originOf("javascript:alert(1)"))
         assertNull(PosWebBridge.originOf("not a url"))
         assertNull(PosWebBridge.originOf(""))
+    }
+
+    @Test fun posOwnPagesOpenInsideTheApp() {
+        val pos = "https://system.caltiger.ai"
+        // Settings → Open kitchen display (window.open, new tab) stays signed in, in the app.
+        assertTrue(PosWebBridge.opensInApp("https://system.caltiger.ai/store/abc/kitchen-display", pos))
+        assertTrue(PosWebBridge.opensInApp("https://System.Caltiger.ai:443/shop/x", "$pos/store/abc/pos"))
+        assertTrue(PosWebBridge.opensInApp("http://192.168.137.1:4173/store/x/kitchen-display", "http://192.168.137.1:4173"))
+        // Other sites, other ports and non-web links still leave the app.
+        assertFalse(PosWebBridge.opensInApp("https://maps.google.com/?q=x", pos))
+        assertFalse(PosWebBridge.opensInApp("http://system.caltiger.ai/store/abc/kitchen-display", pos))
+        assertFalse(PosWebBridge.opensInApp("http://192.168.137.1:3000/", "http://192.168.137.1:4173"))
+        assertFalse(PosWebBridge.opensInApp("about:blank", pos))
+        assertFalse(PosWebBridge.opensInApp("javascript:alert(1)", pos))
     }
 
     @Test fun safeFileNameDropsPathsAndReservedCharacters() {

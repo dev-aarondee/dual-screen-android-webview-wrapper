@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
-        webBridge = PosWebBridge(this) { mainUrl() }
+        webBridge = PosWebBridge(this, { mainUrl() }) { url -> mainWebView.loadUrl(url) }
         mainWebView = createCashierWebView()
         webBridge?.attach(mainWebView)
         // Bluetooth/USB receipt printing (WebView has no Web Bluetooth or WebUSB).
