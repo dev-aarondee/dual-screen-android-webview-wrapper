@@ -10,7 +10,10 @@
  *    and every other app can still use the printer. `key` = the Windows printer name.
  *  - "bluetooth" printers are paired Bluetooth printers. Windows shows them either as a
  *    COM port ("Standard Serial over Bluetooth link (COM5)") or as an installed printer;
- *    both are offered. `address` = "COM5" or the printer name.
+ *    both are offered. `address` = "bt:<Bluetooth address>" for a paired printer's COM port
+ *    (Windows can move it to another COM number when it is paired again, so the port is looked
+ *    up at print time), "COM5" for a cable port (or a printer saved by older versions), or the
+ *    printer name.
  *
  * Methods (all bytes are base64):
  *  - `info`                         → {usb, bluetooth, bluetoothOn, version, platform, desktop}
@@ -34,6 +37,8 @@ class BridgeError extends Error {
 const SERIAL = /^(COM\d+|\/dev\/.+)$/i;
 const isSerial = (address) => SERIAL.test(String(address || ''));
 const isUsbDirect = (key) => /^usb:/i.test(String(key || ''));
+const BT_ADDRESS = /^bt:([0-9A-F]{12})$/i;
+const isBtAddress = (address) => BT_ADDRESS.test(String(address || ''));
 
 // Windows' built-in "printers" that save files or send faxes; a receipt never goes there.
 const VIRTUAL = /^(microsoft print to pdf|microsoft xps document writer|onenote|send to onenote|fax)\b/i;
@@ -41,6 +46,7 @@ const isVirtualPrinter = (p) => VIRTUAL.test(String(p.displayName || p.name || '
 
 function portOption(p) {
   if (p.kind === 'bluetooth') {
+    if (p.address) return { id: `bt:${p.address}`, label: p.device || p.name || p.path, detail: `Bluetooth printer · ${p.path}` };
     return { id: p.path, label: p.device ? `${p.device} (${p.path})` : p.name || p.path, detail: `Bluetooth printer · ${p.path}` };
   }
   if (p.kind === 'serial') return { id: p.path, label: p.name || p.path, detail: `Cable serial port ${p.path} (not Bluetooth)` };
@@ -76,6 +82,68 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
 
   const printerLabel = (p) => p.displayName || p.name;
 
+  // The COM ports, briefly cached: listing them takes PowerShell a second or two.
+  let portCache = null;
+  async function ports(fresh) {
+    if (fresh || !portCache || Date.now() - portCache.at > 60_000) {
+      portCache = { at: Date.now(), list: await backend.listSerialPorts().catch(() => []) };
+    }
+    return portCache.list;
+  }
+
+  /** The COM port Windows uses today for a printer saved as "bt:<address>". */
+  async function portFor(address, fresh) {
+    const want = BT_ADDRESS.exec(address)[1].toUpperCase();
+    const hit = (await ports(fresh)).find((p) => p.kind === 'bluetooth' && p.address === want);
+    return hit ? hit.path : null;
+  }
+
+  const NOT_PAIRED = 'This Bluetooth printer isn\'t paired with this computer any more. Pair it in Windows Settings → Bluetooth & devices, then tap Pair Printer in the POS.';
+  const PORT_MOVED = (port) => `Windows no longer uses ${port} for this printer (it gets a new port when it is paired again). In the POS tap Forget Printer, then Pair Printer and pick it again.`;
+
+  // The port each Bluetooth printer was last reached on. Listing ports runs PowerShell (a
+  // second or two), so it is only redone when a print to the known port fails.
+  const knownPort = new Map();
+
+  async function portForPrint(target) {
+    let port = knownPort.get(target) || await portFor(target, false);
+    if (!port) port = await portFor(target, true);
+    if (!port) throw new BridgeError('unreachable', NOT_PAIRED);
+    return port;
+  }
+
+  async function serialTarget(target) {
+    return async (bytes) => {
+      const port = await portForPrint(target);
+      try {
+        await backend.serialWrite(port, bytes);
+        knownPort.set(target, port);
+      } catch (e) {
+        knownPort.delete(target);
+        // Paired again since the port was found: try the port it has now.
+        const now = await portFor(target, true);
+        if (!now || now === port) throw e;
+        await backend.serialWrite(now, bytes);
+        knownPort.set(target, now);
+      }
+    };
+  }
+
+  /** bt.warm: connect the printer now so the next print doesn't wait. Never fails the POS. */
+  async function warm(target) {
+    if (!backend.serialWarm || !isBtAddress(target)) return { warm: false };
+    try {
+      await serial(async () => {
+        const port = await portForPrint(target);
+        await backend.serialWarm(port);
+        knownPort.set(target, port);
+      });
+      return { warm: true };
+    } catch (_) {
+      return { warm: false };
+    }
+  }
+
   async function usbConnect(args) {
     const [printers, direct] = await Promise.all([
       backend.listPrinters().then((l) => l.filter((p) => !isVirtualPrinter(p))),
@@ -105,12 +173,12 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
   }
 
   async function btConnect(args) {
-    const [ports, printers] = await Promise.all([
-      backend.listSerialPorts().catch(() => []),
+    const [comPorts, printers] = await Promise.all([
+      ports(true),
       backend.listPrinters().catch(() => []),
     ]);
     const options = [
-      ...ports.map(portOption),
+      ...comPorts.map(portOption),
       ...printers.filter((p) => !isVirtualPrinter(p)).map((p) => ({ id: p.name, label: printerLabel(p), detail: 'Installed printer' })),
     ];
     const address = typeof args.address === 'string' ? args.address : '';
@@ -118,7 +186,8 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
       const found = options.find((o) => o.id === address);
       if (found) return { address, name: found.label };
       if (args.prompt === false) {
-        throw new BridgeError('unreachable', `The printer on ${address} isn't paired with this computer any more.`);
+        if (isBtAddress(address)) throw new BridgeError('unreachable', NOT_PAIRED);
+        throw new BridgeError('unreachable', isSerial(address) ? PORT_MOVED(address) : `The printer "${address}" isn't installed on this computer any more.`);
       }
     }
     if (!options.length) {
@@ -133,8 +202,18 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
   async function write(target, args) {
     if (!target) throw new BridgeError('unreachable', 'No printer chosen yet.');
     const bytes = decode(args);
-    await serial(() => {
-      if (isSerial(target)) return backend.serialWrite(target, bytes);
+    await serial(async () => {
+      if (isBtAddress(target)) return (await serialTarget(target))(bytes);
+      if (isSerial(target)) {
+        try {
+          return await backend.serialWrite(target, bytes);
+        } catch (e) {
+          // Saved by an older version as "COM3": if Windows moved the printer, say so.
+          const list = await ports(true);
+          if (list.length && !list.some((p) => p.path === target)) throw new BridgeError('unreachable', PORT_MOVED(target));
+          throw e;
+        }
+      }
       if (isUsbDirect(target)) {
         if (!backend.usbDirectWrite) throw new BridgeError('unreachable', 'Direct USB printing isn\'t available here.');
         return backend.usbDirectWrite(target, bytes);
@@ -159,6 +238,8 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
         return btConnect(args);
       case 'bt.write':
         return write(String(args.address || ''), args);
+      case 'bt.warm':
+        return warm(String(args.address || ''));
       case 'bt.close':
         return {};
       default:
@@ -187,4 +268,4 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
   return { call, handle };
 }
 
-module.exports = { createBridge, BridgeError, isSerial };
+module.exports = { createBridge, BridgeError, isSerial, isBtAddress };

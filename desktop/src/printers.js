@@ -6,7 +6,7 @@
  * printed ESC/POS to a thermal printer. A USB receipt printer with no Windows driver is
  * reached through Windows' own USB printing port (usbprint), again without touching drivers.
  */
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -224,6 +224,7 @@ function parseComPorts(text) {
     if (bluetooth && /^0{12}$/.test(bt)) kind = 'bluetooth-incoming';
     const port = { path: p, name, kind };
     if (device) port.device = device;
+    if (kind === 'bluetooth' && /^[0-9A-F]{12}$/i.test(bt)) port.address = bt.toUpperCase();
     ports.push(port);
   }
   const rank = { bluetooth: 0, serial: 1, 'bluetooth-incoming': 2 };
@@ -286,13 +287,182 @@ async function usbDirectWrite(key, bytes) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function serialWrite(port, bytes, { settleMs = 1500 } = {}) {
-  // Opening a Bluetooth COM port makes Windows connect to the printer. Keep the port open
-  // a moment after writing: closing it at once can drop the link before the bytes go out.
-  const target = IS_WIN ? `\\\\.\\${port}` : port;
+// Keeps one COM port open through .NET's SerialPort, the way Windows POS software opens a
+// Bluetooth printer's outgoing port (opening it is what makes Windows connect to the printer).
+// Connecting takes Windows 1 to 4 seconds, so the port stays open between receipts and only
+// closes after a quiet spell (or when Node sends CLOSE / closes stdin).
+// stdin:  one line per job, the path of a file holding the receipt's bytes, or OPEN to only
+//         connect (the POS asks ahead of a sale or cash moment, so the drawer doesn't wait).
+// stdout: one line per job: "OK", or "ERR <Windows' message>" ("ERR REUSED <message>" when the
+//         port was already open: the link dropped since the last receipt, so connect again at once).
+const SERIAL_SESSION_PS1 = String.raw`
+param([Parameter(Mandatory=$true)][string]$Port)
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
+$sp = $null
+function Close-Port {
+  if ($script:sp -ne $null) {
+    try { if ($script:sp.IsOpen) { $script:sp.Close() } } catch {}
+    try { $script:sp.Dispose() } catch {}
+    $script:sp = $null
+  }
+}
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($line -eq $null -or $line -eq 'CLOSE') { break }
+  $reused = ($sp -ne $null -and $sp.IsOpen)
+  $warm = ($line -eq 'OPEN')
+  try {
+    if (-not $warm) { $bytes = [System.IO.File]::ReadAllBytes($line) }
+    if (-not $reused) {
+      Close-Port
+      $sp = New-Object System.IO.Ports.SerialPort -ArgumentList $Port, 9600
+      $sp.Handshake = [System.IO.Ports.Handshake]::None
+      $sp.WriteTimeout = 20000
+      try { $sp.Open() } catch { throw ("open: " + $_.Exception.GetBaseException().Message) }
+    }
+    if (-not $warm) {
+      $off = 0
+      while ($off -lt $bytes.Length) {
+        $n = [Math]::Min(512, $bytes.Length - $off)
+        $sp.Write($bytes, $off, $n)
+        $off += $n
+      }
+      $sp.BaseStream.Flush()
+    }
+    [Console]::Out.WriteLine('OK')
+  } catch {
+    Close-Port
+    $msg = ([string]$_.Exception.GetBaseException().Message) -replace '\s+', ' '
+    if ($reused) { [Console]::Out.WriteLine('ERR REUSED ' + $msg) } else { [Console]::Out.WriteLine('ERR ' + $msg) }
+  }
+  [Console]::Out.Flush()
+}
+# Closing at once can drop the Bluetooth link before the last bytes go out.
+if ($sp -ne $null -and $sp.IsOpen) { Start-Sleep -Milliseconds 500 }
+Close-Port
+`;
+
+// A counter goes minutes between sales; closing after 30 s (1.0.3) made nearly every sale,
+// cash out and drawer kick connect again (3 to 10 s). Kept open while the store is busy.
+const SERIAL_IDLE_CLOSE_MS = 15 * 60_000;
+const sessions = new Map(); // port → {child, waiting, buf, idle, dead}
+
+function openSession(port) {
+  const child = spawn('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', scriptPath('serial-session.ps1', SERIAL_SESSION_PS1), '-Port', port,
+  ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const s = { port, child, waiting: null, buf: '', idle: null, dead: false };
+  const reply = (line) => {
+    if (!s.waiting) return;
+    const w = s.waiting;
+    s.waiting = null;
+    w(line);
+  };
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (d) => {
+    s.buf += d;
+    let i;
+    while ((i = s.buf.indexOf('\n')) >= 0) {
+      const line = s.buf.slice(0, i).trim();
+      s.buf = s.buf.slice(i + 1);
+      if (line) reply(line);
+    }
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-500); });
+  child.stdin.on('error', () => {});
+  child.unref();
+  for (const p of [child.stdin, child.stdout, child.stderr]) if (p && p.unref) p.unref();
+  const gone = () => {
+    s.dead = true;
+    clearTimeout(s.idle);
+    if (sessions.get(port) === s) sessions.delete(port);
+    reply(`ERR the printer helper stopped ${stderr.trim()}`.trim());
+  };
+  child.on('exit', gone);
+  child.on('error', gone);
+  sessions.set(port, s);
+  return s;
+}
+
+function closeSession(s) {
+  clearTimeout(s.idle);
+  if (sessions.get(s.port) === s) sessions.delete(s.port);
+  try { s.child.stdin.end('CLOSE\n'); } catch (_) { /* already gone */ }
+}
+
+/** Closes every kept-open printer connection (the app is quitting). */
+function closeSerialSessions() {
+  for (const s of [...sessions.values()]) closeSession(s);
+}
+
+/** One job through the port's open session. Rejects with err.reused = true when a kept-open link had dropped. */
+async function sessionSend(port, bytes, timeoutMs = 45_000) {
+  return sessionLine(port, tempJobFile(bytes), timeoutMs);
+}
+
+/** Connects the port's session now (no bytes sent), so the next print doesn't wait for it. */
+async function serialWarm(port) {
+  if (!IS_WIN) return;
+  await sessionLine(port, null, 30_000);
+}
+
+/** `file` null = OPEN (connect only). */
+async function sessionLine(port, file, timeoutMs) {
+  let s = sessions.get(port);
+  if (!s || s.dead) s = openSession(port);
+  clearTimeout(s.idle);
+  try {
+    const line = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        s.waiting = null;
+        resolve('ERR The semaphore timeout period has expired (no answer from the printer)');
+        s.child.kill();
+      }, timeoutMs);
+      s.waiting = (l) => { clearTimeout(timer); resolve(l); };
+      s.child.stdin.write(`${file || 'OPEN'}\n`);
+    });
+    if (line === 'OK') return;
+    const m = /^ERR(\s+REUSED)?\s*(.*)$/.exec(line);
+    const err = new Error(m ? m[2] : line);
+    err.reused = !!(m && m[1]);
+    throw err;
+  } finally {
+    if (file) fs.rm(file, { force: true }, () => {});
+    if (!s.dead) {
+      s.idle = setTimeout(() => closeSession(s), SERIAL_IDLE_CLOSE_MS);
+      s.idle.unref(); // an open printer connection never keeps the app (or a test run) alive
+    }
+  }
+}
+
+/**
+ * Pure. A COM-port failure in plain words. Windows' own reasons ("The semaphore timeout period
+ * has expired", libuv's "UNKNOWN") all mean the printer didn't answer.
+ */
+function explainSerialError(port, raw) {
+  const text = String((raw && raw.message) || raw || '');
+  const m = /ULTRAPOS-ERR:\s*(.*)/.exec(text);
+  const msg = (m ? m[1] : text).trim();
+  if (/semaphore|time(d)?\s?out|ETIMEDOUT|not functioning|element not found|not connected|not ready|UNKNOWN/i.test(msg)) {
+    return `The printer on ${port} didn't answer over Bluetooth. Turn it on, keep it near this computer, and make sure no phone or tablet is connected to it.`;
+  }
+  if (/access.*denied|in use|EBUSY|EACCES|EPERM/i.test(msg)) {
+    return `${port} is being used by another program (another Ultra POS window or a printer tool). Close it and try again.`;
+  }
+  if (/does not exist|cannot find|ENOENT|no such file/i.test(msg)) {
+    return `${port} isn't on this computer any more. Pair the printer again in Windows Bluetooth settings.`;
+  }
+  return `Couldn't reach the printer on ${port}: ${msg}`;
+}
+
+async function serialWriteOnce(port, bytes, settleMs) {
+  if (IS_WIN) return sessionSend(port, bytes);
   let fh;
   try {
-    fh = await fs.promises.open(target, 'r+');
+    fh = await fs.promises.open(port, 'r+');
     let off = 0;
     while (off < bytes.length) {
       const { bytesWritten } = await fh.write(bytes, off, bytes.length - off);
@@ -300,10 +470,37 @@ async function serialWrite(port, bytes, { settleMs = 1500 } = {}) {
       off += bytesWritten;
     }
     await sleep(settleMs);
-  } catch (err) {
-    throw new Error(`Couldn't reach the printer on ${port}. Check it is on and paired. (${err.code || err.message})`);
   } finally {
     if (fh) await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * Sends bytes to a COM port (Windows) or a /dev serial device. A Bluetooth printer that was
+ * asleep often answers on the second try, so one retry follows a short pause. When a link kept
+ * open since the last receipt had dropped, the retry connects again at once.
+ */
+async function serialWrite(port, bytes, { settleMs = 1500, retryDelayMs = 2000 } = {}) {
+  const started = Date.now();
+  try {
+    await serialWriteOnce(port, bytes, settleMs);
+  } catch (first) {
+    if (first && first.reused) {
+      try {
+        return await serialWriteOnce(port, bytes, settleMs);
+      } catch (err) {
+        throw new Error(explainSerialError(port, err));
+      }
+    }
+    // A slow failure already waited out Windows' Bluetooth timeout; a second one would
+    // outlast the POS's 60-second wait.
+    if (Date.now() - started > 15_000) throw new Error(explainSerialError(port, first));
+    await sleep(retryDelayMs);
+    try {
+      await serialWriteOnce(port, bytes, settleMs);
+    } catch (err) {
+      throw new Error(explainSerialError(port, err));
+    }
   }
 }
 
@@ -319,8 +516,9 @@ function createBackend({ getPrinters, pick }) {
     usbDirectWrite,
     rawPrint,
     serialWrite,
+    serialWarm,
     pick,
   };
 }
 
-module.exports = { createBackend, parseComPorts, parseUsbDirect, serialWrite, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1 };
+module.exports = { createBackend, parseComPorts, parseUsbDirect, serialWrite, serialWarm, SERIAL_IDLE_CLOSE_MS, explainSerialError, closeSerialSessions, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1, SERIAL_SESSION_PS1 };

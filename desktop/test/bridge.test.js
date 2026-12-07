@@ -1,11 +1,11 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createBridge, isSerial } = require('../src/bridge');
+const { createBridge, isSerial, isBtAddress } = require('../src/bridge');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseComPorts, parseUsbDirect, serialWrite, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1 } = require('../src/printers');
+const { parseComPorts, parseUsbDirect, serialWrite, explainSerialError, SERIAL_SESSION_PS1, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1 } = require('../src/printers');
 
 function fakeBackend(over = {}) {
   const jobs = [];
@@ -168,11 +168,11 @@ test('the Bluetooth picker names the printer and hides PDF, XPS, OneNote and Fax
         .map((name) => ({ name, displayName: name }));
     },
   });
-  be.pickAnswer = 'COM3';
+  be.pickAnswer = 'bt:DC0D30A1B2C3';
   const c = parse(await createBridge(be).call('bt.connect', '{}'));
-  assert.deepEqual(c, { ok: true, address: 'COM3', name: 'GLPrinter (COM3)' });
+  assert.deepEqual(c, { ok: true, address: 'bt:DC0D30A1B2C3', name: 'GLPrinter' });
   const items = be.picks[0].items;
-  assert.deepEqual(items.map((i) => i.id), ['COM3', 'COM1', 'COM2', 'POS-58']);
+  assert.deepEqual(items.map((i) => i.id), ['bt:DC0D30A1B2C3', 'COM1', 'COM2', 'POS-58']);
   assert.equal(items[0].detail, 'Bluetooth printer · COM3');
   assert.match(items[1].detail, /not Bluetooth/);
   const usb = fakeBackend({ async listPrinters() { return [{ name: 'Microsoft Print to PDF' }, { name: 'POS-58' }]; } });
@@ -185,12 +185,12 @@ test('the COM list script tells outgoing and incoming Bluetooth ports apart', ()
   assert.match(LIST_COM_PS1, /BTHPORT\\Parameters\\Devices/);
 });
 
-test('serial write sends every byte before closing the port', async () => {
+test('serial write sends every byte before closing the port (Mac/Linux serial devices)', { skip: process.platform === 'win32' }, async () => {
   const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ultrapos-com-')), 'COM9');
   fs.writeFileSync(f, '');
-  await serialWrite(f, Buffer.from('\x1b@receipt\n'), { settleMs: 5 });
+  await serialWrite(f, Buffer.from('\x1b@receipt\n'), { settleMs: 5, retryDelayMs: 5 });
   assert.equal(fs.readFileSync(f, 'utf8'), '\x1b@receipt\n');
-  await assert.rejects(serialWrite(f + '-missing', Buffer.from('x'), { settleMs: 5 }), /Couldn't reach the printer/);
+  await assert.rejects(serialWrite(f + '-missing', Buffer.from('x'), { settleMs: 5, retryDelayMs: 5 }), /isn't on this computer any more/);
 });
 
 const USB_LIST = [
@@ -232,4 +232,115 @@ test('usb.connect offers a driverless USB printer and usb.write sends to it dire
 test('direct USB uses Windows\' own USB printing port and never touches drivers', () => {
   assert.match(USB_DIRECT_PS1, /28d78fad-5a12-11d1-ae5b-0000f803a8c2/);
   assert.doesNotMatch(USB_DIRECT_PS1, /pnputil|zadig|winusb|libusb|UpdateDriver|DiInstall/i);
+});
+
+// The same store PC after GLPrinter was paired again (2026-12-03): Windows made COM3 the
+// incoming port and gave the printer COM4. The POS still had "COM3" saved, so every print
+// went to the incoming port and failed with "(UNKNOWN)".
+const GL_PC_REPAIRED = [
+  'Standard Serial over Bluetooth link (COM3)\tBTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\7&2D5F3B1B&0&000000000000_00000003\t000000000000\t',
+  'Standard Serial over Bluetooth link (COM4)\tBTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&2D5F3B1B&0&DC0D30A1B2C3_C00000000\tDC0D30A1B2C3\tGLPrinter',
+].join('\r\n');
+
+function comBackend(text) {
+  const be = fakeBackend({ async listPrinters() { return []; } });
+  be.comText = text;
+  be.lists = 0;
+  be.listSerialPorts = async () => { be.lists++; return parseComPorts(be.comText); };
+  return be;
+}
+
+test('a Bluetooth printer is saved by its address and printed to on the port Windows uses now', async () => {
+  const be = comBackend(GL_PC);
+  const bridge = createBridge(be);
+  const c = parse(await bridge.call('bt.connect', '{}'));
+  assert.equal(c.address, 'bt:DC0D30A1B2C3');
+  await bridge.call('bt.write', JSON.stringify({ address: c.address, data: b64('one') }));
+  be.comText = GL_PC_REPAIRED; // paired again: the printer is on COM4 now
+  be.serialWrite = async (port, bytes) => {
+    if (port !== 'COM4') throw new Error(`The printer on ${port} didn't answer over Bluetooth.`);
+    be.jobs.push(['serial', port, Buffer.from(bytes).toString()]);
+  };
+  const r = parse(await bridge.call('bt.write', JSON.stringify({ address: c.address, data: b64('two') })));
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual(be.jobs, [['serial', 'COM3', 'one'], ['serial', 'COM4', 'two']]);
+  // reconnecting at app start finds it without a prompt
+  assert.equal(parse(await bridge.call('bt.connect', JSON.stringify({ address: c.address, prompt: false }))).ok, true);
+  assert.equal(be.picks.length, 1);
+});
+
+test('a printer saved as "COM3" by 1.0.2 that Windows moved says to pair it again, not "(UNKNOWN)"', async () => {
+  const be = comBackend(GL_PC_REPAIRED);
+  be.serialWrite = async () => { throw new Error('Couldn\'t reach the printer on COM3: UNKNOWN'); };
+  const bridge = createBridge(be);
+  const w = parse(await bridge.call('bt.write', JSON.stringify({ address: 'COM3', data: b64('x') })));
+  assert.equal(w.ok, false);
+  assert.match(w.message, /no longer uses COM3.*Forget Printer, then Pair Printer/);
+  const c = parse(await bridge.call('bt.connect', JSON.stringify({ address: 'COM3', prompt: false })));
+  assert.match(c.message, /no longer uses COM3/);
+  assert.equal(be.picks.length, 0);
+});
+
+test('a Bluetooth printer that was removed from Windows says to pair it again', async () => {
+  const be = comBackend('');
+  const bridge = createBridge(be);
+  const w = parse(await bridge.call('bt.write', JSON.stringify({ address: 'bt:DC0D30A1B2C3', data: b64('x') })));
+  assert.equal(w.code, 'unreachable');
+  assert.match(w.message, /isn't paired with this computer any more/);
+  assert.equal(be.jobs.length, 0);
+  assert.ok(isBtAddress('bt:dc0d30a1b2c3'));
+  assert.ok(!isBtAddress('COM4'));
+  assert.ok(!isSerial('bt:DC0D30A1B2C3'));
+});
+
+test('COM port failures are explained in plain words', () => {
+  assert.match(explainSerialError('COM4', 'ULTRAPOS-ERR: The semaphore timeout period has expired.'), /COM4 didn't answer over Bluetooth.*no phone or tablet/);
+  assert.match(explainSerialError('COM4', new Error('UNKNOWN: unknown error, open')), /didn't answer/);
+  assert.match(explainSerialError('COM4', 'ULTRAPOS-ERR: open: Access to the port \'COM4\' is denied.'), /being used by another program/);
+  assert.match(explainSerialError('COM9', 'ULTRAPOS-ERR: open: The port \'COM9\' does not exist.'), /isn't on this computer any more/);
+  assert.match(explainSerialError('COM4', 'ULTRAPOS-ERR: something odd'), /Couldn't reach the printer on COM4: something odd/);
+  assert.doesNotMatch(explainSerialError('COM4', 'x'), /UNKNOWN/);
+});
+
+test('the COM session script keeps SerialPort open and answers one line per job', () => {
+  assert.match(SERIAL_SESSION_PS1, /System\.IO\.Ports\.SerialPort/);
+  assert.match(SERIAL_SESSION_PS1, /WriteLine\('OK'\)/);
+  assert.match(SERIAL_SESSION_PS1, /'ERR REUSED '/);
+  assert.match(SERIAL_SESSION_PS1, /'CLOSE'/);
+});
+
+test('a printed-to port is remembered: later prints don\'t list the COM ports again (1.0.4)', async () => {
+  const be = comBackend(GL_PC_REPAIRED);
+  const bridge = createBridge(be);
+  const address = 'bt:DC0D30A1B2C3';
+  await bridge.call('bt.write', JSON.stringify({ address, data: b64('one') }));
+  const lists = be.lists;
+  const realNow = Date.now;
+  Date.now = () => realNow() + 10 * 60_000; // well past the 60 s list cache
+  try {
+    await bridge.call('bt.write', JSON.stringify({ address, data: b64('two') }));
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(be.lists, lists);
+  assert.deepEqual(be.jobs, [['serial', 'COM4', 'one'], ['serial', 'COM4', 'two']]);
+});
+
+test('bt.warm connects the printer\'s port ahead of a print and never fails the POS', async () => {
+  const be = comBackend(GL_PC_REPAIRED);
+  const warmed = [];
+  be.serialWarm = async (port) => { warmed.push(port); };
+  const bridge = createBridge(be);
+  assert.deepEqual(parse(await bridge.call('bt.warm', JSON.stringify({ address: 'bt:DC0D30A1B2C3' }))), { ok: true, warm: true });
+  assert.deepEqual(warmed, ['COM4']);
+  be.serialWarm = async () => { throw new Error('no answer'); };
+  assert.deepEqual(parse(await bridge.call('bt.warm', JSON.stringify({ address: 'bt:DC0D30A1B2C3' }))), { ok: true, warm: false });
+  assert.deepEqual(parse(await bridge.call('bt.warm', JSON.stringify({ address: 'POS-80' }))), { ok: true, warm: false });
+  assert.equal(be.jobs.length, 0);
+});
+
+test('the session script can connect without printing (OPEN), and the link stays up between sales', () => {
+  const { SERIAL_IDLE_CLOSE_MS } = require('../src/printers');
+  assert.match(SERIAL_SESSION_PS1, /\$line -eq 'OPEN'/);
+  assert.ok(SERIAL_IDLE_CLOSE_MS >= 10 * 60_000);
 });

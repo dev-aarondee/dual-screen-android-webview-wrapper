@@ -322,10 +322,12 @@ ipcMain.on('native-call', async (e, id, method, argsJson) => {
   const wc = e.sender;
   if (!alive(cashier) || wc !== cashier.webContents) return;
   const frameUrl = (e.senderFrame && e.senderFrame.url) || wc.getURL();
+  const started = Date.now();
   const reply = sameOrigin(frameUrl, settings().main_url)
     ? await bridge.call(method, argsJson)
     : { ok: false, json: JSON.stringify({ code: 'denied', message: 'Printing is only available to the cashier site.' }) };
-  if (!reply.ok) log.error(`printer ${method}: ${reply.json}`);
+  if (!reply.ok) log.error(`printer ${method} (${Date.now() - started} ms): ${reply.json}`);
+  else if (method !== 'info') log.info(`printer ${method} took ${Date.now() - started} ms`);
   if (wc.isDestroyed()) return;
   const js = `window.__ultraposNative&&window.__ultraposNative.resolve(${JSON.stringify(String(id))},${reply.ok ? 'true' : 'false'},${JSON.stringify(reply.json)})`;
   wc.executeJavaScript(js, true).catch(() => {});
