@@ -31,9 +31,11 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
@@ -219,6 +221,23 @@ class MainActivity : ComponentActivity() {
             addView(customerField)
             addView(label("Customer screen now: ${effectiveCustomerUrl().ifBlank { "(black until a store opens)" }}"))
             addView(label("Customer displays found: ${presentationDisplays().size}"))
+        }
+
+        // A kitchen tablet: open the kitchen display (Settings → Open kitchen display), then
+        // make it the page the app always starts on.
+        val current = startPageFor(mainWebView.url, mainUrl())
+        if (current != null) {
+            form.addView(Button(this).apply {
+                text = "Open this page every time the app starts"
+                isAllCaps = false
+                setOnClickListener {
+                    prefs.edit().putString(PREF_MAIN_URL, current).apply()
+                    mainField.setText(current)
+                    Toast.makeText(this@MainActivity, "The app now starts on this page", Toast.LENGTH_LONG).show()
+                    urlDialog?.dismiss()
+                }
+            }, 0)
+            form.addView(label("This page: $current"), 0)
         }
 
         urlDialog = AlertDialog.Builder(this)
@@ -618,6 +637,16 @@ class MainActivity : ComponentActivity() {
          * "https://system.caltiger.ai/store/abc/pos?x=1" → "https://system.caltiger.ai/store/abc/second-screen".
          * Null when the cashier isn't inside a store yet (sign-in page, store picker).
          */
+        /**
+         * The page the cashier screen is on, offered as the page the app starts on (a kitchen
+         * tablet on the kitchen display). Only a POS page that isn't the start page already.
+         */
+        fun startPageFor(pageUrl: String?, mainUrl: String): String? {
+            val url = pageUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (!PosWebBridge.opensInApp(url, mainUrl)) return null
+            return url.takeIf { it.trimEnd('/') != mainUrl.trim().trimEnd('/') }
+        }
+
         fun secondScreenUrlFor(url: String): String? {
             val m = STORE_PATH.find(url) ?: return null
             return "${m.groupValues[1]}/store/${m.groupValues[2]}/second-screen"

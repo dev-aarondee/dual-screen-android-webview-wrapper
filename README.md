@@ -64,7 +64,10 @@ To build locally instead, you need JDK 17 and the Android SDK (platform 34):
 **First run**
 1. Open **Ultra POS**. When asked, tap **Open settings** and turn on **Display over other apps**, then go back.
 2. Tap the top-left corner 5 times and set the cashier URL and the customer URL.
-3. Optional: in Android settings, set Ultra POS to start on boot or pin it (screen pinning or your MDM's kiosk mode).
+3. **Kitchen tablet (kitchen display only):** sign in, open POS Settings → **Open kitchen display**,
+   tap the top-left corner 5 times and tap **Open this page every time the app starts**. The app then
+   always opens on the kitchen display. To undo it, put the POS address back in the cashier URL field.
+4. Optional: in Android settings, set Ultra POS to start on boot or pin it (screen pinning or your MDM's kiosk mode).
 
 ## Printing (built-in, USB and Bluetooth printers)
 

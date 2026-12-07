@@ -7,6 +7,17 @@ import org.junit.Test
 class UrlHelpersTest {
 
     @Test
+    fun kitchenDisplayCanBecomeTheStartPage() {
+        val home = "https://system.caltiger.ai"
+        val kds = "https://system.caltiger.ai/store/abc/kitchen-display"
+        assertEquals(kds, MainActivity.startPageFor(kds, home))
+        assertNull(MainActivity.startPageFor("$home/", home)) // already the start page
+        assertNull(MainActivity.startPageFor("https://maps.google.com/", home)) // not the POS
+        assertNull(MainActivity.startPageFor("about:blank", home))
+        assertNull(MainActivity.startPageFor(null, home))
+    }
+
+    @Test
     fun secondScreenFollowsCashierStore() {
         assertEquals(
             "https://system.caltiger.ai/store/abc-123/second-screen",
