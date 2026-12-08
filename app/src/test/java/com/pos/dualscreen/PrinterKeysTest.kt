@@ -44,4 +44,11 @@ class PrinterKeysTest {
         assertTrue(PrinterKeys.looksLikePrinter("Headset", 0x0600))
         assertFalse(PrinterKeys.looksLikePrinter("Galaxy Buds", 0x0400))
     }
+
+    @Test
+    fun socketKindThatWorkedGoesFirst() {
+        assertEquals(listOf(false, true), PrinterKeys.socketOrder(null))
+        assertEquals(listOf(false, true), PrinterKeys.socketOrder(false))
+        assertEquals(listOf(true, false), PrinterKeys.socketOrder(true))
+    }
 }

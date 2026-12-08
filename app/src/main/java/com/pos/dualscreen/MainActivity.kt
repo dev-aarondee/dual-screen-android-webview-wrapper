@@ -8,10 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
@@ -22,13 +25,17 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
@@ -49,11 +56,16 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var mainWebView: WebView
     private var printerBridge: NativePrinterBridge? = null
+    /** Printing, exports, links, NFC, uploads, camera, location and share for the POS page. */
+    private var webBridge: PosWebBridge? = null
     private lateinit var displayManager: DisplayManager
     private var customerPresentation: CustomerPresentation? = null
     private var overlayPromptShown = false
     private var urlDialog: AlertDialog? = null
     private var autoCustomerUrl: String? = null
+    private var lastCashierUrl: String? = null
+    /** True while the cashier screen is visible; the customer screen only shows then. */
+    private var inForeground = false
 
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -80,17 +92,18 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
-        mainWebView = createWebView(this) { url -> onCashierUrlChanged(url) }
+        webBridge = PosWebBridge(this, { mainUrl() }) { url -> mainWebView.loadUrl(url) }
+        mainWebView = createCashierWebView()
+        webBridge?.attach(mainWebView)
         // Bluetooth/USB receipt printing (WebView has no Web Bluetooth or WebUSB).
         printerBridge = NativePrinterBridge(this) { mainUrl() }.also { it.attach(mainWebView) }
         setContentView(mainWebView)
         enterImmersive()
 
-        if (savedInstanceState != null) {
-            mainWebView.restoreState(savedInstanceState)
-        } else {
-            mainWebView.loadUrl(mainUrl())
-        }
+        // After Android recreates the app, load the page the cashier was on. (WebView.restoreState
+        // can leave a blank white page, since it no longer restores what was on screen.)
+        val savedUrl = savedInstanceState?.getString(STATE_CASHIER_URL)?.takeIf { it.startsWith("http") }
+        mainWebView.loadUrl(savedUrl ?: mainUrl())
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -103,17 +116,32 @@ class MainActivity : ComponentActivity() {
         displayManager.registerDisplayListener(displayListener, mainHandler)
     }
 
+    override fun onStart() {
+        super.onStart()
+        inForeground = true
+        refreshPresentation()
+    }
+
+    override fun onStop() {
+        // The cashier left the app (Home, recents, another app, screen off): close the customer
+        // screen too, so it never shows a stale cart. It comes back in onStart.
+        inForeground = false
+        dismissPresentation()
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         enterImmersive()
         mainWebView.onResume()
+        webBridge?.onResume()
         maybePromptOverlayPermission()
         refreshPresentation()
     }
 
     override fun onPause() {
+        webBridge?.onPause()
         mainWebView.onPause()
-        // The customer WebView is left running so the rear screen stays live.
         CookieManager.getInstance().flush()
         super.onPause()
     }
@@ -125,7 +153,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        mainWebView.saveState(outState)
+        (mainWebView.url ?: lastCashierUrl)?.takeIf { it.startsWith("http") }
+            ?.let { outState.putString(STATE_CASHIER_URL, it) }
     }
 
     override fun onDestroy() {
@@ -136,6 +165,8 @@ class MainActivity : ComponentActivity() {
         dismissPresentation()
         printerBridge?.destroy()
         printerBridge = null
+        webBridge?.destroy()
+        webBridge = null
         destroyWebView(mainWebView)
         super.onDestroy()
     }
@@ -192,6 +223,23 @@ class MainActivity : ComponentActivity() {
             addView(label("Customer displays found: ${presentationDisplays().size}"))
         }
 
+        // A kitchen tablet: open the kitchen display (Settings → Open kitchen display), then
+        // make it the page the app always starts on.
+        val current = startPageFor(mainWebView.url, mainUrl())
+        if (current != null) {
+            form.addView(Button(this).apply {
+                text = "Open this page every time the app starts"
+                isAllCaps = false
+                setOnClickListener {
+                    prefs.edit().putString(PREF_MAIN_URL, current).apply()
+                    mainField.setText(current)
+                    Toast.makeText(this@MainActivity, "The app now starts on this page", Toast.LENGTH_LONG).show()
+                    urlDialog?.dismiss()
+                }
+            }, 0)
+            form.addView(label("This page: $current"), 0)
+        }
+
         urlDialog = AlertDialog.Builder(this)
             .setTitle("Screen URLs")
             .setView(form)
@@ -209,6 +257,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reloadBothScreens() {
+        webBridge?.attach(mainWebView) // the cashier URL (and so the trusted site) may have changed
         mainWebView.loadUrl(mainUrl())
         val presentation = customerPresentation
         if (presentation != null) presentation.load(effectiveCustomerUrl()) else refreshPresentation()
@@ -220,6 +269,7 @@ class MainActivity : ComponentActivity() {
      * (myenterprisex SecondScreenPage, fed by the cashier tab through shared localStorage).
      */
     private fun onCashierUrlChanged(url: String) {
+        if (isPosUrl(url)) lastCashierUrl = url
         val derived = secondScreenUrlFor(url) ?: return
         if (derived == autoCustomerUrl) return
         autoCustomerUrl = derived
@@ -236,6 +286,10 @@ class MainActivity : ComponentActivity() {
     /** Shows, moves or removes the customer Presentation to match the connected displays. */
     private fun refreshPresentation() {
         if (isFinishing || isDestroyed) return
+        if (!inForeground) {
+            dismissPresentation()
+            return
+        }
         val target = presentationDisplays().firstOrNull()
         val current = customerPresentation
 
@@ -251,8 +305,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPresentation(display: Display): CustomerPresentation? {
-        // With "Display over other apps" granted, an overlay window survives the activity
-        // being backgrounded and is more reliable on Rockchip firmware. Fall back to a plain
+        // With "Display over other apps" granted, the overlay window type is more reliable on
+        // Rockchip firmware. (It is still closed whenever the cashier leaves the app.) Fall back to a plain
         // Presentation if the firmware rejects the overlay type.
         val useOverlay = Settings.canDrawOverlays(this)
         return try {
@@ -305,7 +359,15 @@ class MainActivity : ComponentActivity() {
             }
             // Build the WebView with the Presentation's context so it gets the
             // customer screen's size and density, not the cashier screen's.
-            val view = createWebView(context)
+            val view = createWebView(context, customerScreen = true, onGone = {
+                // The page's renderer died: start the customer screen over instead of a white screen.
+                mainHandler.post {
+                    if (customerPresentation === this@CustomerPresentation) {
+                        dismissPresentation()
+                        refreshPresentation()
+                    }
+                }
+            })
             webView = view
             setContentView(view)
             window?.let { hideSystemBars(it, view) }
@@ -362,9 +424,39 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- WebView setup
 
+    private fun createCashierWebView(): WebView = createWebView(
+        this,
+        onGone = { mainHandler.post { recoverCashier() } },
+        chromeClient = webBridge?.chromeClient(),
+        onPageStarted = { webBridge?.onPageStarted() },
+    ) { url -> onCashierUrlChanged(url) }
+
+    /**
+     * The cashier page's renderer died (crash, or Android reclaimed it while the app was in the
+     * background). Without this the WebView stays white, or the whole app is killed. Build a
+     * fresh WebView and reopen the page the cashier was on; the POS keeps its own offline data.
+     */
+    private fun recoverCashier() {
+        if (isFinishing || isDestroyed) return
+        val url = lastCashierUrl ?: mainUrl()
+        Log.w(TAG, "Cashier page stopped; reopening $url")
+        val old = mainWebView
+        mainWebView = createCashierWebView()
+        printerBridge?.attach(mainWebView)
+        webBridge?.attach(mainWebView)
+        setContentView(mainWebView)
+        enterImmersive()
+        destroyWebView(old)
+        mainWebView.loadUrl(url)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(
         context: Context,
+        customerScreen: Boolean = false,
+        onGone: (() -> Unit)? = null,
+        chromeClient: WebChromeClient? = null,
+        onPageStarted: (() -> Unit)? = null,
         onUrlChanged: ((String) -> Unit)? = null,
     ): WebView = WebView(context).apply {
         layoutParams = ViewGroup.LayoutParams(
@@ -384,6 +476,9 @@ class MainActivity : ComponentActivity() {
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             javaScriptCanOpenWindowsAutomatically = true
+            // A popup (window.open, target=_blank) becomes a separate window the app handles,
+            // instead of replacing this page with a blank (black) one.
+            setSupportMultipleWindows(true)
             loadWithOverviewMode = true
             useWideViewPort = true
             setSupportZoom(false)
@@ -397,12 +492,68 @@ class MainActivity : ComponentActivity() {
             setAcceptThirdPartyCookies(webView, true)
         }
 
-        webChromeClient = WebChromeClient()
+        webChromeClient = chromeClient ?: object : WebChromeClient() {
+            // The customer screen opens no popups; the page stays as it is.
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message) = false
+        }
         webViewClient = object : WebViewClient() {
+            /** True while a failed POS page is being reopened from the terminal's saved copy. */
+            private var fromSavedCopy = false
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                super.onPageFinished(view, url)
+                if (fromSavedCopy && url != null && url.startsWith("http")) {
+                    fromSavedCopy = false
+                    view.settings.cacheMode = WebSettings.LOAD_DEFAULT // later loads get fresh pages again
+                }
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                onPageStarted?.invoke()
+            }
+
             // Fires for full loads and SPA pushState navigations alike.
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 if (url != null) onUrlChanged?.invoke(url)
+            }
+
+            // First start with no internet: nothing of the POS is saved yet, so say so and
+            // retry by itself. Once it has loaded once, the web app's own offline copy opens.
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                super.onReceivedError(view, request, error)
+                val url = request.url?.toString() ?: return
+                if (!request.isForMainFrame || !url.startsWith("http")) return
+                Log.w(TAG, "Could not load $url: ${error.errorCode} ${error.description}")
+                if (!customerScreen && !isPosUrl(url)) {
+                    // A link to another site (a file download, a payment page) failed inside the POS
+                    // screen. Open it in the browser and bring the POS back, instead of a page that
+                    // keeps retrying that link (1.0.8 got stuck on "Please connect to the internet").
+                    openInBrowser(url)
+                    view.loadUrl(lastCashierUrl ?: mainUrl())
+                    return
+                }
+                // The POS page didn't load: open the copy already saved on the terminal first.
+                // Only when there is none does the app show a message.
+                if (!fromSavedCopy) {
+                    fromSavedCopy = true
+                    view.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                    view.loadUrl(url)
+                    return
+                }
+                fromSavedCopy = false
+                view.settings.cacheMode = WebSettings.LOAD_DEFAULT
+                // Online but the POS didn't load: say what went wrong instead of "connect to the internet".
+                val problem = if (hasInternet()) "${error.description} (${error.errorCode})" else null
+                view.loadDataWithBaseURL(null, offlinePageHtml(url, customerScreen, problem), "text/html", "utf-8", null)
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                Log.w(TAG, "WebView renderer gone (crashed=${detail.didCrash()}, customer=$customerScreen)")
+                val recover = onGone ?: return false
+                recover()
+                return true
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -442,6 +593,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** True for pages of the cashier URL's own site (the POS), false for any other site. */
+    private fun isPosUrl(url: String): Boolean {
+        val origin = PosWebBridge.originOf(url) ?: return false
+        return origin == PosWebBridge.originOf(mainUrl())
+    }
+
+    private fun hasInternet(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun openInBrowser(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "No browser for $url", e)
+        }
+    }
+
     private fun mainUrl(): String =
         prefs.getString(PREF_MAIN_URL, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_MAIN_URL
 
@@ -465,6 +637,16 @@ class MainActivity : ComponentActivity() {
          * "https://system.caltiger.ai/store/abc/pos?x=1" → "https://system.caltiger.ai/store/abc/second-screen".
          * Null when the cashier isn't inside a store yet (sign-in page, store picker).
          */
+        /**
+         * The page the cashier screen is on, offered as the page the app starts on (a kitchen
+         * tablet on the kitchen display). Only a POS page that isn't the start page already.
+         */
+        fun startPageFor(pageUrl: String?, mainUrl: String): String? {
+            val url = pageUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (!PosWebBridge.opensInApp(url, mainUrl)) return null
+            return url.takeIf { it.trimEnd('/') != mainUrl.trim().trimEnd('/') }
+        }
+
         fun secondScreenUrlFor(url: String): String? {
             val m = STORE_PATH.find(url) ?: return null
             return "${m.groupValues[1]}/store/${m.groupValues[2]}/second-screen"
@@ -474,7 +656,59 @@ class MainActivity : ComponentActivity() {
         private const val HOTSPOT_TAPS = 5
         private const val HOTSPOT_WINDOW_MS = 3_000L
 
+        private const val STATE_CASHIER_URL = "cashier_url"
         private const val BLANK_PAGE = "<html><body style=\"margin:0;background:#000\"></body></html>"
+
+        /** A JS string literal that is also safe inside an HTML <script>. */
+        fun jsString(s: String): String = buildString {
+            append('"')
+            for (c in s) {
+                if (c.isLetterOrDigit() && c.code < 128 || c in ":/.?=-_~#%+,;@!*()[]$") append(c)
+                else append("\\u%04x".format(c.code))
+            }
+            append('"')
+        }
+
+        /**
+         * Shown when the POS can't load and nothing is saved on the terminal yet. It opens
+         * [url] by itself once the connection is back. The customer screen gets a quiet line.
+         */
+        fun offlinePageHtml(url: String, customerScreen: Boolean, problem: String? = null): String {
+            val body = if (customerScreen) {
+                "<h1 class=\"quiet\">Waiting for the internet…</h1>"
+            } else if (problem != null) {
+                "<h1>Ultra POS didn't open</h1>" +
+                    "<p>The terminal is online, but the POS page didn't load. This screen tries again by itself.</p>" +
+                    "<button onclick=\"retry()\">Try again</button>" +
+                    "<p class=\"why\">Reason: ${htmlEscape(problem)}</p>"
+            } else {
+                "<h1>Please connect to the internet</h1>" +
+                    "<p>Ultra POS needs the internet once to download your store's data. " +
+                    "After that it keeps working even when the internet is down.</p>" +
+                    "<p>Check the Wi-Fi or network cable. This screen opens the POS by itself " +
+                    "as soon as the connection is back.</p>" +
+                    "<button onclick=\"retry()\">Try again</button>"
+            }
+            return """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;background:#0b0b0c;color:#f2f2f2;font:16px/1.5 sans-serif}
+.w{height:100%;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;text-align:center}
+.c{max-width:520px}h1{font-size:24px;margin:0 0 12px}p{margin:0 0 12px;color:#c9c9cc}
+h1.quiet{font-size:18px;font-weight:400;color:#8a8a8e}
+p.why{margin-top:20px;font-size:13px;color:#8a8a8e}
+button{margin-top:12px;font:inherit;font-weight:600;padding:12px 28px;min-height:48px;border-radius:8px;border:0;background:#2563eb;color:#fff}
+</style></head><body><div class="w"><div class="c">$body</div></div>
+<script>
+var target=${jsString(url)};
+function retry(){location.replace(target);}
+window.addEventListener('online',function(){setTimeout(retry,1000);});
+setInterval(function(){if(navigator.onLine)retry();},${if (problem != null) 10000 else 15000});
+</script></body></html>"""
+        }
+
+        fun htmlEscape(s: String): String =
+            s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 
         /**
          * Adds a scheme when someone pastes a bare host: https:// for "system.caltiger.ai",

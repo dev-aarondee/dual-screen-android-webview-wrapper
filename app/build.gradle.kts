@@ -11,8 +11,8 @@ android {
         applicationId = "com.pos.dualscreen"
         minSdk = 30 // Android 11 (OJ-D3 ships Android 11–14)
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.0.5"
+        versionCode = 13
+        versionName = "1.0.12"
     }
 
     // One fixed key (GitHub secrets → env in CI) so every build installs over the last one.
@@ -54,5 +54,6 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
+    implementation("androidx.webkit:webkit:1.11.0")
     testImplementation("junit:junit:4.13.2")
 }

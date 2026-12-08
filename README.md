@@ -62,14 +62,17 @@ To build locally instead, you need JDK 17 and the Android SDK (platform 34):
 2. Open it with the Files app. Allow **Install unknown apps** for that app when asked, then tap **Install**.
 
 **First run**
-1. Open **ultrapos**. When asked, tap **Open settings** and turn on **Display over other apps**, then go back.
+1. Open **Ultra POS**. When asked, tap **Open settings** and turn on **Display over other apps**, then go back.
 2. Tap the top-left corner 5 times and set the cashier URL and the customer URL.
-3. Optional: in Android settings, set ultrapos to start on boot or pin it (screen pinning or your MDM's kiosk mode).
+3. **Kitchen tablet (kitchen display only):** sign in, open POS Settings → **Open kitchen display**,
+   tap the top-left corner 5 times and tap **Open this page every time the app starts**. The app then
+   always opens on the kitchen display. To undo it, put the POS address back in the cashier URL field.
+4. Optional: in Android settings, set Ultra POS to start on boot or pin it (screen pinning or your MDM's kiosk mode).
 
 ## Printing (built-in, USB and Bluetooth printers)
 
 Android WebView has no Web Bluetooth or WebUSB, so the browser's printer pickers don't work inside an
-app. ultrapos does the printer I/O itself and gives the cashier page a small bridge
+app. Ultra POS does the printer I/O itself and gives the cashier page a small bridge
 (`window.UltraPOSNative`). Ultra POS uses it automatically when it runs inside the app, so the store's
 existing **Bluetooth** and **USB** printer settings and every print button keep working.
 
@@ -82,6 +85,62 @@ existing **Bluetooth** and **USB** printer settings and every print button keep 
 - Only pages from the cashier URL's site can use the bridge.
 - If the built-in printer doesn't show in the USB list, it is wired as a serial port, not USB, and
   needs the terminal maker's printer SDK. Tell us the model.
+
+## Everything else the POS pages do (1.0.9)
+
+A plain Android WebView can't print a page, save a file, open a popup or share. Before 1.0.9, pages that
+printed (payslips, hotel folios, delivery slips, reports) replaced the cashier screen with a black page.
+The app now speaks the same channel as the POS's own Android app (`window.UltraPosAndroid`), and fills
+in the rest:
+
+| On the POS page | In the app |
+|---|---|
+| Print button, auto-print, "Print" popups | Android's print screen (pick a printer, or Save as PDF); the POS page stays |
+| Export (PDF, CSV, Excel, picture) | Saved to **Downloads** and opened |
+| Links that open another site | Opened in the browser; the POS and its cart stay put |
+| New-tab pages of the POS itself (Settings → **Open kitchen display**, the storefront) | Opened in the app, still signed in; **Back** returns to the POS (1.0.11; before, they opened the browser, which showed a login page or a bare link) |
+| Upload a file or photo | Android's file picker, with the camera for photo inputs |
+| Barcode scanner, attendance photo | Camera (Android asks once) |
+| Check-in location | Location (Android asks once) |
+| Share | Android's share sheet |
+| NFC cards (read, write) | The terminal's NFC reader, if it has one |
+| File download links | Android's downloader, into **Downloads** |
+
+Only pages from the cashier URL's own site get these. While Android's print, camera or share screen is
+open, the app counts as "left", so the customer screen goes dark until the cashier is back.
+
+## No internet
+
+The POS web app keeps its own offline copy, so once it has opened one time it works offline. On a
+first start with no internet (nothing saved yet), both apps show **Please connect to the internet**
+and open the POS by themselves as soon as the connection is back.
+
+## Windows PC app (`desktop/`)
+
+The same app for a Windows PC: **UltraPOS-Setup-x.y.z.exe** from the
+[Releases](../../releases) page (tags `desktop-v*`). Windows may say "Windows protected your PC"
+because the installer isn't code-signed yet: click **More info → Run anyway**.
+
+- The cashier screen opens on the main monitor. The customer display opens full screen on the
+  second monitor, following the cashier's store, the same as the terminal.
+- Tap or click the top-left corner 5 times, or press **Ctrl+Shift+U**, for **Screen URLs**,
+  *Open when this computer starts*, full screen and **Quit**. Keys: **F11** full screen,
+  **F5** reload.
+- A log of failed loads, page crashes and print errors is kept at
+  `%APPDATA%\Ultra POS\logs\ultrapos.log` (Screen URLs → **Open log folder**). It never holds
+  receipt contents or anything staff type.
+- Printing uses the same `window.UltraPOSNative` bridge. In the POS, the **USB** method lists the
+  printers installed in Windows and sends receipts through the printer's own driver, so the
+  driver stays and other apps can still print. A USB receipt printer that Windows has no driver for ("Driver is
+  unavailable") is listed too, as *USB cable, printed directly*: receipts go straight to Windows'
+  own USB printing port, again without installing or replacing any driver. The **Bluetooth** method lists paired Bluetooth
+  printers by name ("GLPrinter (COM3)") and installed printers. Windows gives each paired printer
+  two COM ports; only the outgoing one is listed, since the incoming one never reaches the printer.
+  The "Driver is unavailable" printer Windows adds for it is not needed. Never replace the printer's driver (for
+  example with Zadig).
+- Build: push a change under `desktop/` and the **Build Windows app** workflow uploads the
+  `ultrapos-windows` artifact. Local run: `cd desktop && npm install && npm start`; tests:
+  `npm test`.
 
 ## Troubleshooting
 
@@ -101,4 +160,6 @@ app/build.gradle.kts                              minSdk 30, target/compile 34
 app/src/main/AndroidManifest.xml
 app/src/main/java/com/pos/dualscreen/MainActivity.kt
 app/src/main/java/com/pos/dualscreen/NativePrinterBridge.kt   USB + Bluetooth printing for the page
+app/src/main/java/com/pos/dualscreen/PosWebBridge.kt          print, save, links, share, uploads, camera, location
+app/src/main/java/com/pos/dualscreen/NfcBridge.kt             NFC card read and write
 ```
