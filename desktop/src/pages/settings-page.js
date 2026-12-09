@@ -9,6 +9,7 @@ async function init() {
   $('fullscreen').checked = s.fullscreen;
   $('now').textContent = `Customer screen now: ${s.effectiveCustomerUrl || '(black until a store opens)'}`;
   $('displays').textContent = `Customer displays found: ${s.customerDisplays}`;
+  showZoom(s.zoom);
   $('version').textContent = `Ultra POS for Windows ${s.version}`;
   $('main').focus();
   $('main').select();
@@ -23,6 +24,15 @@ $('form').addEventListener('submit', (e) => {
     fullscreen: $('fullscreen').checked,
   }).then(() => window.close());
 });
+function showZoom(zoom) {
+  $('zoom').textContent = `${zoom}%`;
+  $('zoomOut').disabled = zoom <= 50;
+  $('zoomIn').disabled = zoom >= 200;
+}
+const zoom = (direction) => window.ultrapos.invoke('settings:zoom', direction).then((z) => { if (z) showZoom(z); });
+$('zoomOut').addEventListener('click', () => zoom(-1));
+$('zoomIn').addEventListener('click', () => zoom(1));
+$('zoomReset').addEventListener('click', () => zoom(0));
 $('reload').addEventListener('click', () => window.ultrapos.invoke('settings:reload').then(() => window.close()));
 $('cancel').addEventListener('click', () => window.close());
 $('quit').addEventListener('click', () => window.ultrapos.invoke('settings:quit'));

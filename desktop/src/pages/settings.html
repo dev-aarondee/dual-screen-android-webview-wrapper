@@ -16,6 +16,14 @@
     <input id="customer" type="text" spellcheck="false" autocomplete="off" placeholder="Blank = the cashier's store second screen">
     <p class="muted" id="now"></p>
     <p class="muted" id="displays"></p>
+    <label>Screen size (zoom)</label>
+    <div class="zoom">
+      <button type="button" id="zoomOut" aria-label="Smaller">&minus;</button>
+      <output id="zoom">100%</output>
+      <button type="button" id="zoomIn" aria-label="Bigger">+</button>
+      <button type="button" id="zoomReset" class="link">100%</button>
+      <span class="muted">Cashier screen only. Changes at once. Ctrl + / Ctrl &minus; / Ctrl 0 work too.</span>
+    </div>
     <label class="check"><input id="startup" type="checkbox"> Open Ultra POS when this computer starts</label>
     <label class="check"><input id="fullscreen" type="checkbox"> Cashier screen fills the whole monitor</label>
     <p class="muted" id="version"></p>

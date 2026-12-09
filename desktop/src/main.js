@@ -14,10 +14,13 @@
  *   internet" page shows and opens the POS by itself when the connection is back. After
  *   one load, the web app's own offline copy opens without internet.
  * - Tap the top-left corner 5 times (or press Ctrl+Shift+U) for the Screen URLs settings.
+ * - Zoom (Screen URLs, or Ctrl + / Ctrl - / Ctrl 0) sizes only the cashier screen. Both
+ *   windows show the same site, so each uses its own zoom ('isolated'); otherwise Chromium
+ *   would zoom the customer screen too.
  */
 const { app, BrowserWindow, screen, ipcMain, shell, powerSaveBlocker, Menu } = require('electron');
 const path = require('path');
-const { createStore } = require('./settings');
+const { createStore, stepZoom } = require('./settings');
 const { secondScreenUrlFor, sameOrigin } = require('./urls');
 const { createBridge } = require('./bridge');
 const { createBackend } = require('./printers');
@@ -131,6 +134,8 @@ function createCashier() {
   });
 
   const wc = cashier.webContents;
+  wc.setZoomMode('isolated');
+  wc.on('did-navigate', () => applyZoom());
   guardNavigation(wc);
   attachOfflineFallback(cashier, 'cashier');
   wc.on('did-navigate', (_e, url) => onCashierUrlChanged(url));
@@ -140,12 +145,29 @@ function createCashier() {
     const key = String(input.key).toLowerCase();
     const ctrl = input.control || input.meta;
     if (ctrl && input.shift && key === 'u') { e.preventDefault(); openSettings(); }
+    else if (ctrl && !input.alt && (key === '=' || key === '+' || key === 'add')) { e.preventDefault(); changeZoom(1); }
+    else if (ctrl && !input.alt && (key === '-' || key === 'subtract')) { e.preventDefault(); changeZoom(-1); }
+    else if (ctrl && !input.alt && key === '0') { e.preventDefault(); changeZoom(0); }
     else if (key === 'f11') { e.preventDefault(); cashier.setFullScreen(!cashier.isFullScreen()); }
     else if (key === 'f5' || (ctrl && !input.shift && key === 'r')) { e.preventDefault(); wc.reload(); }
     else if (ctrl && input.shift && key === 'i') { e.preventDefault(); wc.toggleDevTools(); }
   });
 
   cashier.loadURL(s.main_url);
+}
+
+/** Sizes the cashier screen to the saved zoom. Isolated zoom is reapplied after every page load. */
+function applyZoom() {
+  if (alive(cashier)) cashier.webContents.setZoomFactor(settings().zoom / 100);
+}
+
+/** +1 bigger, -1 smaller, 0 back to 100%. Saves it and returns the new zoom in percent. */
+function changeZoom(direction) {
+  const zoom = stepZoom(settings().zoom, direction);
+  store.save({ zoom });
+  applyZoom();
+  log.info(`cashier zoom ${zoom}%`);
+  return zoom;
 }
 
 /** With customer_url blank, the customer screen follows the cashier's store. */
@@ -207,6 +229,9 @@ function refreshCustomer() {
       customerDisplayId = null;
     }
   });
+  // The customer screen always stays at 100%, whatever the cashier screen's zoom.
+  win.webContents.setZoomMode('isolated');
+  win.webContents.on('did-navigate', () => win.webContents.setZoomFactor(1));
   guardNavigation(win.webContents);
   attachOfflineFallback(win, 'customer');
   loadCustomer(effectiveCustomerUrl());
@@ -232,7 +257,7 @@ function openSettings() {
     parent: alive(cashier) ? cashier : undefined,
     modal: alive(cashier),
     width: 560,
-    height: 520,
+    height: 650,
     resizable: false,
     minimizable: false,
     maximizable: false,
@@ -269,6 +294,7 @@ ipcMain.handle('settings:save', (e, patch) => {
   reloadBothScreens();
   return true;
 });
+ipcMain.handle('settings:zoom', (e, direction) => (fromSettings(e) ? changeZoom(Number(direction) || 0) : null));
 ipcMain.handle('settings:reload', (e) => { if (fromSettings(e)) reloadBothScreens(); return true; });
 ipcMain.handle('settings:quit', (e) => { if (fromSettings(e)) app.quit(); return true; });
 ipcMain.handle('settings:logs', async (e) => { if (fromSettings(e)) { log.info('log folder opened'); await shell.openPath(log.dir); } return true; });
