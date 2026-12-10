@@ -53,11 +53,13 @@ import java.util.concurrent.Executors
  * WebView inside an [android.app.Presentation]. Both WebViews live in the same process, so
  * same-origin localStorage / IndexedDB / BroadcastChannel are shared between the screens.
  *
- * Tap the top-left corner 5 times quickly to change the URLs on the terminal.
+ * Tap the top-left corner 5 times quickly to change the URLs and the cashier screen's zoom.
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var mainWebView: WebView
+    /** Holds [mainWebView] and zooms it (Settings → Screen size). */
+    private lateinit var zoomFrame: ZoomFrame
     private var printerBridge: NativePrinterBridge? = null
     /** Printing, exports, links, NFC, uploads, camera, location and share for the POS page. */
     private var webBridge: PosWebBridge? = null
@@ -106,7 +108,11 @@ class MainActivity : ComponentActivity() {
         webBridge?.attach(mainWebView)
         // Bluetooth/USB receipt printing (WebView has no Web Bluetooth or WebUSB).
         printerBridge = NativePrinterBridge(this) { mainUrl() }.also { it.attach(mainWebView) }
-        setContentView(mainWebView)
+        zoomFrame = ZoomFrame(this).apply {
+            zoom = zoomPercent() / 100f
+            addView(mainWebView)
+        }
+        setContentView(zoomFrame)
         enterImmersive()
 
         // After Android recreates the app, load the page the cashier was on. (WebView.restoreState
@@ -223,9 +229,43 @@ class MainActivity : ComponentActivity() {
         val customerField = field(customerUrl()).apply {
             hint = "Blank = the cashier's store second screen"
         }
+        // Screen size: changes at once and is saved at once, so the cashier sees the result.
+        val zoomText = TextView(this).apply {
+            textSize = 20f
+            gravity = android.view.Gravity.CENTER
+            minWidth = (72 * resources.displayMetrics.density).toInt()
+        }
+        val zoomOut = Button(this).apply { text = "−"; textSize = 22f }
+        val zoomIn = Button(this).apply { text = "+"; textSize = 22f }
+        val zoomReset = Button(this).apply { text = "100%"; isAllCaps = false }
+        fun showZoom() {
+            val z = zoomPercent()
+            zoomText.text = "$z%"
+            zoomOut.isEnabled = z > ZOOM_MIN
+            zoomIn.isEnabled = z < ZOOM_MAX
+        }
+        fun changeZoom(direction: Int) {
+            setZoom(stepZoom(zoomPercent(), direction))
+            showZoom()
+        }
+        zoomOut.setOnClickListener { changeZoom(-1) }
+        zoomIn.setOnClickListener { changeZoom(1) }
+        zoomReset.setOnClickListener { changeZoom(0) }
+        showZoom()
+        val zoomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(zoomOut)
+            addView(zoomText)
+            addView(zoomIn)
+            addView(zoomReset)
+        }
+
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad / 2, pad, 0)
+            addView(label("Screen size (zoom) — cashier screen only, changes at once"))
+            addView(zoomRow)
             addView(label("Cashier screen URL (main_url)"))
             addView(mainField)
             addView(label("Customer screen URL (customer_url)"))
@@ -257,7 +297,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-        }, 2)
+        }, form.indexOfChild(mainField) + 1)
 
         // A kitchen tablet: open the kitchen display (Settings → Open kitchen display), then
         // make it the page the app always starts on.
@@ -278,7 +318,7 @@ class MainActivity : ComponentActivity() {
 
         urlDialog = AlertDialog.Builder(this)
             .setTitle("Screen URLs")
-            .setView(form)
+            .setView(android.widget.ScrollView(this).apply { addView(form) })
             .setPositiveButton("Save & reload") { _, _ ->
                 prefs.edit()
                     .putString(PREF_MAIN_URL, normalizeUrl(mainField.text.toString()))
@@ -595,9 +635,9 @@ class MainActivity : ComponentActivity() {
         mainWebView = createCashierWebView()
         printerBridge?.attach(mainWebView)
         webBridge?.attach(mainWebView)
-        setContentView(mainWebView)
+        destroyWebView(old) // also takes it out of zoomFrame
+        zoomFrame.addView(mainWebView)
         enterImmersive()
-        destroyWebView(old)
         mainWebView.loadUrl(url)
     }
 
@@ -786,6 +826,16 @@ class MainActivity : ComponentActivity() {
 
     private fun customerUrl(): String = prefs.getString(PREF_CUSTOMER_URL, null) ?: DEFAULT_CUSTOMER_URL
 
+    private fun zoomPercent(): Int = clampZoom(prefs.getInt(PREF_ZOOM, 100))
+
+    /** Saves the cashier screen's zoom and applies it at once. The customer screen stays at 100%. */
+    private fun setZoom(percent: Int) {
+        val z = clampZoom(percent)
+        prefs.edit().putInt(PREF_ZOOM, z).apply()
+        zoomFrame.zoom = z / 100f
+        Log.i(TAG, "Cashier zoom $z%")
+    }
+
     companion object {
         private const val TAG = "DualScreen"
 
@@ -793,6 +843,19 @@ class MainActivity : ComponentActivity() {
         const val PREF_MAIN_URL = "main_url"
         const val PREF_CUSTOMER_URL = "customer_url"
         private const val PREF_OVERLAY_DECLINED = "overlay_prompt_declined"
+        const val PREF_ZOOM = "zoom_percent"
+
+        /** Cashier screen zoom, in percent: 50 to 200, in steps of 10. */
+        const val ZOOM_MIN = 50
+        const val ZOOM_MAX = 200
+        private const val ZOOM_STEP = 10
+
+        fun clampZoom(percent: Int): Int =
+            (Math.round(percent / ZOOM_STEP.toFloat()) * ZOOM_STEP).coerceIn(ZOOM_MIN, ZOOM_MAX)
+
+        /** One step bigger (+1) or smaller (-1); 0 goes back to 100%. */
+        fun stepZoom(current: Int, direction: Int): Int =
+            if (direction == 0) 100 else clampZoom(clampZoom(current) + Integer.signum(direction) * ZOOM_STEP)
 
         const val DEFAULT_MAIN_URL = "https://system.caltiger.ai"
         /** Empty = follow the cashier's store (see [secondScreenUrlFor]). */

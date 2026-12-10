@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { secondScreenUrlFor, normalizeUrl, sameOrigin } = require('../src/urls');
-const { clean, DEFAULTS, createStore } = require('../src/settings');
+const { clean, clampZoom, stepZoom, DEFAULTS, createStore } = require('../src/settings');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -36,7 +36,7 @@ test('the printer bridge only serves the cashier origin', () => {
 test('settings fill defaults and survive junk', () => {
   assert.deepEqual(clean(null), { ...DEFAULTS });
   assert.deepEqual(clean({ main_url: 'pos.example.com', customer_url: ' ', fullscreen: 'yes' }), {
-    main_url: 'https://pos.example.com', customer_url: '', start_with_windows: true, fullscreen: true,
+    main_url: 'https://pos.example.com', customer_url: '', start_with_windows: true, fullscreen: true, zoom: 100,
   });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ultrapos-test-'));
   const store = createStore(dir);
@@ -47,4 +47,19 @@ test('settings fill defaults and survive junk', () => {
   assert.equal(again.fullscreen, false);
   fs.writeFileSync(store.file, '{not json');
   assert.equal(createStore(dir).load().main_url, DEFAULTS.main_url);
+});
+
+test('zoom stays between 50% and 200% in steps of 10', () => {
+  assert.equal(clampZoom(undefined), 100);
+  assert.equal(clampZoom('abc'), 100);
+  assert.equal(clampZoom(10), 50);
+  assert.equal(clampZoom(999), 200);
+  assert.equal(clampZoom(124), 120);
+  assert.equal(stepZoom(100, 1), 110);
+  assert.equal(stepZoom(100, -1), 90);
+  assert.equal(stepZoom(200, 1), 200);
+  assert.equal(stepZoom(50, -1), 50);
+  assert.equal(stepZoom(150, 0), 100);
+  assert.equal(clean({ zoom: 130 }).zoom, 130);
+  assert.equal(clean({ zoom: 'x' }).zoom, 100);
 });

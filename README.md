@@ -28,6 +28,9 @@ reaches the terminal without a new APK.
   dialog. Paste new URLs and tap **Save & reload**. The URLs are saved in SharedPreferences and survive restarts.
   Typing a bare host is fine: `system.caltiger.ai` becomes `https://…`, and `192.168.1.20:5173` becomes `http://…`.
   The taps still reach the web page, so a menu button in that corner keeps working.
+- **Screen size (zoom)** in the same dialog: **−** / **+** in steps of 10% (50% to 200%), **100%** to reset.
+  It changes the cashier screen at once and is saved; the customer screen stays at 100%. The page
+  reflows to fit, like a browser's zoom, so nothing is cut off at the bottom.
 - Full screen with no status or navigation bars, and the screen stays on. Back goes back in WebView
   history and never closes the app.
 - On first launch it asks for **Display over other apps**. With that permission on, the customer
@@ -124,8 +127,8 @@ because the installer isn't code-signed yet: click **More info → Run anyway**.
 - The cashier screen opens on the main monitor. The customer display opens full screen on the
   second monitor, following the cashier's store, the same as the terminal.
 - Tap or click the top-left corner 5 times, or press **Ctrl+Shift+U**, for **Screen URLs**,
-  *Open when this computer starts*, full screen and **Quit**. Keys: **F11** full screen,
-  **F5** reload.
+  *Open when this computer starts*, full screen, **Screen size (zoom)** and **Quit**. Keys: **F11** full screen,
+  **F5** reload, **Ctrl +** / **Ctrl −** / **Ctrl 0** zoom the cashier screen (the customer screen stays at 100%).
 - A log of failed loads, page crashes and print errors is kept at
   `%APPDATA%\Ultra POS\logs\ultrapos.log` (Screen URLs → **Open log folder**). It never holds
   receipt contents or anything staff type.
