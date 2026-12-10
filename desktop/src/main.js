@@ -18,7 +18,8 @@
 const { app, BrowserWindow, screen, ipcMain, shell, powerSaveBlocker, Menu } = require('electron');
 const path = require('path');
 const { createStore } = require('./settings');
-const { secondScreenUrlFor, sameOrigin } = require('./urls');
+const { secondScreenUrlFor, sameOrigin, originOf, normalizeUrl } = require('./urls');
+const finder = require('./finder');
 const { createBridge } = require('./bridge');
 const { createBackend } = require('./printers');
 const { createLog } = require('./log');
@@ -43,6 +44,14 @@ let customerDisplayId = null;
 let settingsWin = null;
 let picker = null;
 let autoCustomerUrl = null;
+let lastCashierUrl = null;
+// Black-screen watchdog and store-server finder (see checkCashierShowing).
+let finding = false;
+let lastRecoverAt = 0;
+let blankTimer = null;
+const STUCK_LOADING_MS = 25000;
+const BLANK_AFTER_FINISH_MS = 8000;
+const RECOVER_GAP_MS = 30000;
 
 // ------------------------------------------------------------------ helpers
 
@@ -134,6 +143,13 @@ function createCashier() {
   guardNavigation(wc);
   attachOfflineFallback(cashier, 'cashier');
   wc.on('did-navigate', (_e, url) => onCashierUrlChanged(url));
+  wc.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument && /^https?:/i.test(details.url)) armBlankCheck(STUCK_LOADING_MS);
+  });
+  wc.on('did-finish-load', () => { if (/^https?:/i.test(wc.getURL())) armBlankCheck(BLANK_AFTER_FINISH_MS); });
+  wc.on('did-fail-load', (_e, code, _desc, url, isMainFrame) => {
+    if (isMainFrame && code !== -3 && finder.isLocalServerUrl(url)) recoverConnection("the store server didn't answer", false);
+  });
   wc.on('did-navigate-in-page', (_e, url, isMainFrame) => { if (isMainFrame) onCashierUrlChanged(url); });
   wc.on('before-input-event', (e, input) => {
     if (input.type !== 'keyDown') return;
@@ -150,10 +166,96 @@ function createCashier() {
 
 /** With customer_url blank, the customer screen follows the cashier's store. */
 function onCashierUrlChanged(url) {
+  if (sameOrigin(url, settings().main_url)) lastCashierUrl = url;
   const derived = secondScreenUrlFor(url);
   if (!derived || derived === autoCustomerUrl) return;
   autoCustomerUrl = derived;
   if (!settings().customer_url) loadCustomer(derived);
+}
+
+// ------------------------------------------------------------------ black-screen watchdog
+
+function armBlankCheck(delayMs) {
+  clearTimeout(blankTimer);
+  blankTimer = setTimeout(checkCashierShowing, delayMs);
+}
+
+/**
+ * Chill-Out 2026-12-09: the cashier screen stayed black although the store server
+ * was up, until "Save & reload". A store page that never finishes, or any page that
+ * finishes with nothing on it, is reloaded from the server here; a store server that
+ * moved is found first.
+ */
+async function checkCashierShowing() {
+  if (!alive(cashier)) return;
+  const wc = cashier.webContents;
+  const url = wc.getURL();
+  if (!/^https?:/i.test(url)) return; // our own offline page retries by itself
+  if (wc.isLoading()) {
+    if (finder.isLocalServerUrl(url)) recoverConnection("the page didn't finish loading", true);
+    else armBlankCheck(STUCK_LOADING_MS); // the cloud may just be slow
+    return;
+  }
+  try {
+    if (await wc.executeJavaScript(finder.BLANK_PROBE, true)) recoverConnection('the page is blank', true);
+  } catch { /* page navigated away meanwhile */ }
+}
+
+function showServerMissing(page) {
+  cashier.loadFile(path.join(PAGES, 'offline.html'), {
+    query: { url: page, mode: 'cashier', reason: "The store server isn't answering on this network. Check that the store PC is on." },
+  });
+}
+
+/** Checks the saved server (and, for a store PC, looks for it on this network), then reopens the page from the server. */
+async function recoverConnection(reason, blank) {
+  const now = Date.now();
+  if (finding) return;
+  if (now - lastRecoverAt < RECOVER_GAP_MS) {
+    if (blank) armBlankCheck(RECOVER_GAP_MS - (now - lastRecoverAt) + 1000);
+    return;
+  }
+  const saved = settings().main_url;
+  const local = finder.isLocalServerUrl(saved);
+  if (!local && !blank) return;
+  finding = true;
+  lastRecoverAt = now;
+  log.info(`cashier: ${reason}; checking ${local ? 'the store server' : 'the page'}`);
+  const page = lastCashierUrl && sameOrigin(lastCashierUrl, saved) ? lastCashierUrl : saved;
+  let found = null;
+  try {
+    found = local ? await finder.find(saved) : null;
+  } catch (e) {
+    log.error(`store server search failed: ${e}`);
+  } finally {
+    finding = false;
+  }
+  if (!alive(cashier)) return;
+  if (local && !found) {
+    log.info('cashier: no store server answers on this network');
+    if (blank) showServerMissing(page);
+    else armBlankCheck(BLANK_AFTER_FINISH_MS);
+    return;
+  }
+  let next = page;
+  if (found && found.moved) {
+    next = finder.withOrigin(page, found.origin);
+    moveServer(found.origin);
+    log.info(`cashier: store server found at ${found.origin}`);
+  }
+  cashier.webContents.loadURL(next, { extraHeaders: 'pragma: no-cache\ncache-control: no-cache\n' });
+}
+
+/** Saves [origin] as the store server's address, keeping each screen's page. */
+function moveServer(origin) {
+  const s = settings();
+  const old = originOf(s.main_url);
+  const patch = { main_url: finder.withOrigin(s.main_url, origin) };
+  if (s.customer_url && originOf(s.customer_url) === old) patch.customer_url = finder.withOrigin(s.customer_url, origin);
+  store.save(patch);
+  if (lastCashierUrl) lastCashierUrl = finder.withOrigin(lastCashierUrl, origin);
+  autoCustomerUrl = null;
+  if (patch.customer_url && alive(customer)) loadCustomer(effectiveCustomerUrl());
 }
 
 // ------------------------------------------------------------------ customer display
@@ -232,7 +334,7 @@ function openSettings() {
     parent: alive(cashier) ? cashier : undefined,
     modal: alive(cashier),
     width: 560,
-    height: 520,
+    height: 580,
     resizable: false,
     minimizable: false,
     maximizable: false,
@@ -268,6 +370,12 @@ ipcMain.handle('settings:save', (e, patch) => {
   if (alive(cashier)) cashier.setFullScreen(s.fullscreen);
   reloadBothScreens();
   return true;
+});
+ipcMain.handle('settings:find', async (e, typed) => {
+  if (!fromSettings(e)) return null;
+  const url = normalizeUrl(String(typed || '')) || settings().main_url;
+  const found = await finder.find(url).catch(() => null);
+  return found ? { origin: found.origin, url: finder.withOrigin(url, found.origin) } : null;
 });
 ipcMain.handle('settings:reload', (e) => { if (fromSettings(e)) reloadBothScreens(); return true; });
 ipcMain.handle('settings:quit', (e) => { if (fromSettings(e)) app.quit(); return true; });

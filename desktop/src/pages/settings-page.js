@@ -24,6 +24,24 @@ $('form').addEventListener('submit', (e) => {
   }).then(() => window.close());
 });
 $('reload').addEventListener('click', () => window.ultrapos.invoke('settings:reload').then(() => window.close()));
+$('find').addEventListener('click', async () => {
+  const button = $('find');
+  button.disabled = true;
+  button.textContent = 'Searching this network…';
+  $('found').textContent = '';
+  try {
+    const found = await window.ultrapos.invoke('settings:find', $('main').value);
+    if (found) {
+      $('main').value = found.url;
+      $('found').textContent = `Found at ${found.origin}. Click Save & reload.`;
+    } else {
+      $('found').textContent = 'No store server found. Check that the store PC is on and on the same network.';
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Find store server on this network';
+  }
+});
 $('cancel').addEventListener('click', () => window.close());
 $('quit').addEventListener('click', () => window.ultrapos.invoke('settings:quit'));
 $('logs').addEventListener('click', () => window.ultrapos.invoke('settings:logs'));
