@@ -11,6 +11,7 @@ async function init() {
   $('displays').textContent = `Customer displays found: ${s.customerDisplays}`;
   showZoom(s.zoom);
   $('version').textContent = `Ultra POS for Windows ${s.version}`;
+  window.ultrapos.invoke('settings:update', 'status').then((st) => { showUpdate(st); if (st?.phase === 'downloading') pollDownload(); });
   $('main').focus();
   $('main').select();
 }
@@ -55,6 +56,52 @@ $('find').addEventListener('click', async () => {
 $('cancel').addEventListener('click', () => window.close());
 $('quit').addEventListener('click', () => window.ultrapos.invoke('settings:quit'));
 $('logs').addEventListener('click', () => window.ultrapos.invoke('settings:logs'));
+// Update to latest version: check → (confirm) → download with progress → install (app reopens).
+const mb = (n) => `${Math.round(n / 1048576)} MB`;
+let updatePhase = 'idle';
+function showUpdate(st) {
+  if (!st) return;
+  updatePhase = st.phase;
+  const button = $('update');
+  const bar = $('updateBar');
+  const latest = st.latest?.version;
+  bar.hidden = st.phase !== 'downloading';
+  button.disabled = ['checking', 'downloading', 'installing'].includes(st.phase);
+  button.classList.toggle('primary', st.phase === 'available');
+  const msg = {
+    idle: '',
+    checking: 'Checking for a newer version…',
+    current: `You have the latest version (${st.current}).`,
+    available: `Version ${latest} is available. Ultra POS closes for about a minute while it installs, then opens again. Queued receipts are kept.`,
+    downloading: st.total ? `Downloading ${latest}… ${mb(st.received)} of ${mb(st.total)}` : `Downloading ${latest}…`,
+    ready: `Version ${latest} is downloaded. Installing…`,
+    installing: `Installing ${latest}. Ultra POS will close and open again by itself.`,
+    error: st.error || 'The update did not work. Try again.',
+  }[st.phase] ?? '';
+  $('updateMsg').textContent = msg;
+  if (st.total) bar.value = Math.floor((st.received / st.total) * 100);
+  button.textContent = st.phase === 'available' ? `Install ${latest} now`
+    : st.phase === 'error' ? 'Try again'
+    : st.phase === 'checking' ? 'Checking…'
+    : 'Update to latest version';
+}
+async function pollDownload() {
+  let st;
+  do {
+    await new Promise((r) => setTimeout(r, 400));
+    st = await window.ultrapos.invoke('settings:update', 'status');
+    showUpdate(st);
+  } while (st?.phase === 'downloading');
+  if (st?.phase === 'ready') showUpdate(await window.ultrapos.invoke('settings:update', 'install'));
+}
+$('update').addEventListener('click', async () => {
+  if (updatePhase === 'available') {
+    showUpdate(await window.ultrapos.invoke('settings:update', 'download'));
+    return pollDownload();
+  }
+  showUpdate({ phase: 'checking' });
+  showUpdate(await window.ultrapos.invoke('settings:update', 'check'));
+});
 $('printers').addEventListener('click', () => window.ultrapos.invoke('settings:printers'));
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.close(); });
 
