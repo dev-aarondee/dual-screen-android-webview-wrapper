@@ -22,3 +22,9 @@ ul.pick small { display: block; color: var(--muted); }
 .zoom output { min-width: 56px; text-align: center; font-size: 18px; font-weight: 600; }
 .zoom .muted { flex-basis: 100%; margin: 0; }
 button:disabled { opacity: 0.4; cursor: default; }
+.update { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.update #version { margin: 0; }
+.update #updateMsg { flex-basis: 100%; margin: 0; }
+.update #updateMsg:empty { display: none; }
+.update progress { flex-basis: 100%; height: 8px; accent-color: var(--accent); }
+[hidden] { display: none !important; }
