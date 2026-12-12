@@ -55,6 +55,7 @@ $('find').addEventListener('click', async () => {
 $('cancel').addEventListener('click', () => window.close());
 $('quit').addEventListener('click', () => window.ultrapos.invoke('settings:quit'));
 $('logs').addEventListener('click', () => window.ultrapos.invoke('settings:logs'));
+$('printers').addEventListener('click', () => window.ultrapos.invoke('settings:printers'));
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.close(); });
 
 init();

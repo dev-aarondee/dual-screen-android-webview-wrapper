@@ -140,7 +140,23 @@ because the installer isn't code-signed yet: click **More info → Run anyway**.
   printers by name ("GLPrinter (COM3)") and installed printers. Windows gives each paired printer
   two COM ports; only the outgoing one is listed, since the incoming one never reaches the printer.
   The "Driver is unavailable" printer Windows adds for it is not needed. Never replace the printer's driver (for
-  example with Zadig).
+  example with Zadig). Each installed printer shows its port (an IP address or COM4) under its name.
+- **Queued printing (1.0.7): LAN print servers and printers.** Screen URLs → **Printers…** (set a
+  supervisor PIN the first time). Add each printer once: a **LAN print server** such as the Wavlink
+  (LPR, port 515, queue `lp1`), a **LAN printer** (port 9100), or **Bluetooth, USB or COM**. Each can
+  have a **backup printer** used while it is offline; those receipts say "via backup".
+  - The cashier site hands receipts to `UltraPOSNative.printer.enqueue({jobId, printerId, type, data, copies})`.
+    They are saved on this PC first (`%APPDATA%\Ultra POS\print-queue.db`), then sent one at a time in
+    order. A printer that is off or unplugged is retried every 2, 5, 10, then 15 s until it answers;
+    nothing is lost and nobody has to press anything. The same `jobId` twice never prints twice.
+  - A receipt that may already have printed (the app closed mid-send, or the printer went quiet after
+    taking it) prints again with a **REPRINT** line, so it is never silently doubled.
+  - Each printer shows **Ready**, **Reconnecting** (failing under a minute) or **Offline**, with the
+    reason in plain words, how many receipts are waiting, a **Print test page** button and a
+    **Reprint** button on recent jobs. The cashier site gets the same states through
+    `printer.onStatus(cb)` and `printer.getStatus(id)`.
+  - **Export logs…** saves one text file with the printers, recent jobs and every print attempt
+    (`print.log`) to send to support. It holds no receipt contents and no PIN.
 - Build: push a change under `desktop/` and the **Build Windows app** workflow uploads the
   `ultrapos-windows` artifact. Local run: `cd desktop && npm install && npm start`; tests:
   `npm test`.
@@ -165,4 +181,7 @@ app/src/main/java/com/pos/dualscreen/MainActivity.kt
 app/src/main/java/com/pos/dualscreen/NativePrinterBridge.kt   USB + Bluetooth printing for the page
 app/src/main/java/com/pos/dualscreen/PosWebBridge.kt          print, save, links, share, uploads, camera, location
 app/src/main/java/com/pos/dualscreen/NfcBridge.kt             NFC card read and write
+desktop/src/print-queue.js                        queued printing: SQLite jobs, one worker per printer, health
+desktop/src/lpr.js                                LPR (RFC 1179), raw 9100 and the TCP health check
+desktop/src/printer-service.js, printer-config.js the cashier API, the Printers window, printers.json, PIN
 ```

@@ -78,13 +78,16 @@ test('usb.write sends the exact bytes to the Windows printer queue', async () =>
   assert.deepEqual(be.jobs, [['printer', 'POS-80', '\x1b@hello']]);
 });
 
-test('bt.connect lists COM ports and printers; bt.write picks the right path', async () => {
+test('bt.connect offers the ports; a printer saved earlier still connects and prints', async () => {
   const be = fakeBackend();
   be.pickAnswer = 'COM5';
   const bridge = createBridge(be);
   const c = parse(await bridge.call('bt.connect', '{}'));
   assert.deepEqual(c, { ok: true, address: 'COM5', name: 'Standard Serial over Bluetooth link (COM5)' });
-  assert.deepEqual(be.picks[0].items.map((i) => i.id), ['COM5', 'POS-80', 'Office Laser']);
+  assert.deepEqual(be.picks[0].items.map((i) => i.id), ['COM5']);
+  // Saved by an older version as an installed printer: still recognised without a picker.
+  const old = parse(await bridge.call('bt.connect', JSON.stringify({ address: 'POS-80', prompt: false })));
+  assert.deepEqual(old, { ok: true, address: 'POS-80', name: 'POS-80 Receipt' });
   await bridge.call('bt.write', JSON.stringify({ address: 'COM5', data: b64('a') }));
   await bridge.call('bt.write', JSON.stringify({ address: 'POS-80', data: b64('b') }));
   assert.deepEqual(be.jobs, [['serial', 'COM5', 'a'], ['printer', 'POS-80', 'b']]);
@@ -160,7 +163,7 @@ test('a paired Bluetooth printer shows once, by its name, and the incoming port 
   ]);
 });
 
-test('the Bluetooth picker names the printer and hides PDF, XPS, OneNote and Fax', async () => {
+test('the Bluetooth picker lists only Bluetooth (BTHENUM) ports: no cable ports, no installed printers', async () => {
   const be = fakeBackend({
     async listSerialPorts() { return parseComPorts(GL_PC); },
     async listPrinters() {
@@ -172,9 +175,13 @@ test('the Bluetooth picker names the printer and hides PDF, XPS, OneNote and Fax
   const c = parse(await createBridge(be).call('bt.connect', '{}'));
   assert.deepEqual(c, { ok: true, address: 'bt:DC0D30A1B2C3', name: 'GLPrinter' });
   const items = be.picks[0].items;
-  assert.deepEqual(items.map((i) => i.id), ['bt:DC0D30A1B2C3', 'COM1', 'COM2', 'POS-58']);
+  assert.deepEqual(items.map((i) => i.id), ['bt:DC0D30A1B2C3']);
   assert.equal(items[0].detail, 'Bluetooth printer · COM3');
-  assert.match(items[1].detail, /not Bluetooth/);
+  // A cable port or an installed printer saved earlier keeps working.
+  for (const address of ['COM1', 'POS-58']) {
+    const r = parse(await createBridge(be).call('bt.connect', JSON.stringify({ address, prompt: false })));
+    assert.equal(r.ok, true, address);
+  }
   const usb = fakeBackend({ async listPrinters() { return [{ name: 'Microsoft Print to PDF' }, { name: 'POS-58' }]; } });
   await createBridge(usb).call('usb.connect', '{}');
   assert.deepEqual(usb.picks[0].items.map((i) => i.id), ['POS-58']);
@@ -343,4 +350,43 @@ test('the session script can connect without printing (OPEN), and the link stays
   const { SERIAL_IDLE_CLOSE_MS } = require('../src/printers');
   assert.match(SERIAL_SESSION_PS1, /\$line -eq 'OPEN'/);
   assert.ok(SERIAL_IDLE_CLOSE_MS >= 10 * 60_000);
+});
+
+test('the installed-printer list shows each printer\'s port, so staff can see which one it is', async () => {
+  const be = fakeBackend({
+    async listPrinters() {
+      return [
+        { name: 'Kitchen', displayName: 'Kitchen', host: '169.254.10.10', port: 'IP_169.254.10.10' },
+        { name: 'POS-58', displayName: 'POS-58', port: 'COM4', isDefault: true },
+        { name: 'Old', displayName: 'Old' },
+      ];
+    },
+  });
+  await createBridge(be).call('usb.connect', '{}');
+  assert.deepEqual(be.picks[0].items.map((i) => i.detail), [
+    'Installed printer · 169.254.10.10',
+    'Windows default printer · COM4',
+    'Installed printer',
+  ]);
+});
+
+test('printer ports parse from Windows and from lpstat', () => {
+  const { parsePrinterPorts, parseLpstat, LIST_PRINTER_PORTS_PS1 } = require('../src/printers');
+  const win = parsePrinterPorts('POS-80\tIP_169.254.10.10\t169.254.10.10\r\nBT Printer\tCOM4:\t\r\n\r\n');
+  assert.deepEqual(win.get('POS-80'), { port: 'IP_169.254.10.10', host: '169.254.10.10' });
+  assert.deepEqual(win.get('BT Printer'), { port: 'COM4' });
+  const mac = parseLpstat('device for Office: ipp://10.0.0.5/ipp/print\ndevice for Zebra: usb://Zebra/LP2844\n');
+  assert.equal(mac.get('Office').host, '10.0.0.5');
+  assert.equal(mac.get('Zebra').host, undefined);
+  assert.match(LIST_PRINTER_PORTS_PS1, /Win32_TCPIPPrinterPort/);
+});
+
+test('sendBytes routes like a print and waits its turn behind other prints', async () => {
+  const be = fakeBackend();
+  const bridge = createBridge(be);
+  await Promise.all([
+    bridge.call('usb.write', JSON.stringify({ key: 'POS-80', data: b64('1') })),
+    bridge.sendBytes('COM5', Buffer.from('2')),
+  ]);
+  assert.deepEqual(be.jobs, [['printer', 'POS-80', '1'], ['serial', 'COM5', '2']]);
 });

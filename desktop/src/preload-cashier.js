@@ -5,6 +5,44 @@
 // calls from pages on the cashier URL's origin.
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Queued printing (print-queue.js): a receipt handed over once prints eventually, in order,
+// never twice by accident. Every method returns a Promise; failures reject with {code, message}.
+const statusListeners = new Set();
+const jobListeners = new Set();
+ipcRenderer.on('printer-status', (_e, s) => { for (const cb of statusListeners) { try { cb(s); } catch (_) { /* page's own error */ } } });
+ipcRenderer.on('printer-job', (_e, j) => { for (const cb of jobListeners) { try { cb(j); } catch (_) { /* page's own error */ } } });
+
+async function printerCall(method, args) {
+  const r = await ipcRenderer.invoke('printer:call', method, args == null ? {} : args);
+  if (!r || !r.ok) throw (r && r.error) || { code: 'unreachable', message: 'Printing is not available.' };
+  return r.result;
+}
+
+const printer = {
+  /** {jobId, printerId, type: 'receipt'|'kitchen', data: base64 ESC/POS, copies} → {jobId, status, duplicate} */
+  enqueue: (job) => printerCall('enqueue', job),
+  /** → {printerId, name, state: 'ready'|'reconnecting'|'offline', queued, held, usingBackup, lastError, lastOkAt}; every printer's when no id is given */
+  getStatus: (printerId) => printerCall('getStatus', { printerId: printerId == null ? '' : String(printerId) }),
+  /** Prints a printed job again with a REPRINT line → {jobId (the new one), status, duplicate} */
+  reprint: (jobId) => printerCall('reprint', { jobId: String(jobId ?? '') }),
+  /** → [{id, name, transport, status}] */
+  listPrinters: () => printerCall('listPrinters', {}),
+  /** Prints a short test ticket now → {ok, ms} */
+  testPrint: (printerId) => printerCall('testPrint', { printerId: String(printerId ?? '') }),
+  /** cb(status) on every change of a printer's state or queue. Returns a function that stops it. */
+  onStatus(cb) {
+    if (typeof cb !== 'function') return () => {};
+    statusListeners.add(cb);
+    return () => statusListeners.delete(cb);
+  },
+  /** cb({jobId, printerId, status: 'done'|'pending'|'failed_hold', error}) after each attempt. */
+  onJob(cb) {
+    if (typeof cb !== 'function') return () => {};
+    jobListeners.add(cb);
+    return () => jobListeners.delete(cb);
+  },
+};
+
 contextBridge.exposeInMainWorld('UltraPOSNative', {
   // Read synchronously by the web app (src/lib/terminalApp.ts) so its help
   // gives Windows steps here, not the Android app's.
@@ -13,6 +51,7 @@ contextBridge.exposeInMainWorld('UltraPOSNative', {
   call(id, method, argsJson) {
     ipcRenderer.send('native-call', String(id), String(method), argsJson == null ? '' : String(argsJson));
   },
+  printer,
 });
 
 // Tap (or click) the top-left corner 5 times within 3 seconds to open the

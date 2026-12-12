@@ -9,7 +9,10 @@
  *   same-origin localStorage / BroadcastChannel the web app uses to feed the customer
  *   screen just works.
  * - The cashier window gets `window.UltraPOSNative` (see bridge.js) so receipts print
- *   through the printer's own Windows driver.
+ *   through the printer's own Windows driver, and `UltraPOSNative.printer` (printer-service.js):
+ *   a print queue that sends to LAN print servers (LPR), LAN printers (9100) or the ports above,
+ *   retrying by itself until each receipt is out. Printers are set up in the Printers window
+ *   (Screen URLs → Printers…, behind a supervisor PIN).
  * - With no internet on the first start (nothing saved yet), a "Please connect to the
  *   internet" page shows and opens the POS by itself when the connection is back. After
  *   one load, the web app's own offline copy opens without internet.
@@ -18,7 +21,8 @@
  *   windows show the same site, so each uses its own zoom ('isolated'); otherwise Chromium
  *   would zoom the customer screen too.
  */
-const { app, BrowserWindow, screen, ipcMain, shell, powerSaveBlocker, Menu } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, shell, powerSaveBlocker, Menu, dialog } = require('electron');
+const fs = require('fs');
 const path = require('path');
 const { createStore, stepZoom } = require('./settings');
 const { secondScreenUrlFor, sameOrigin, originOf, normalizeUrl } = require('./urls');
@@ -26,6 +30,7 @@ const finder = require('./finder');
 const { createBridge } = require('./bridge');
 const { createBackend } = require('./printers');
 const { createLog } = require('./log');
+const { createPrinterService } = require('./printer-service');
 
 if (process.env.ULTRAPOS_USER_DATA) app.setPath('userData', process.env.ULTRAPOS_USER_DATA);
 // Order sounds and the customer screen's videos play without a click first.
@@ -41,6 +46,9 @@ const BLANK = 'data:text/html;charset=utf-8,' + encodeURIComponent('<html><body 
 
 let store;
 let bridge;
+let printing = null;
+let printersWin = null;
+let printersSession = null;
 let cashier = null;
 let customer = null;
 let customerDisplayId = null;
@@ -406,6 +414,74 @@ ipcMain.handle('settings:zoom', (e, direction) => (fromSettings(e) ? changeZoom(
 ipcMain.handle('settings:reload', (e) => { if (fromSettings(e)) reloadBothScreens(); return true; });
 ipcMain.handle('settings:quit', (e) => { if (fromSettings(e)) app.quit(); return true; });
 ipcMain.handle('settings:logs', async (e) => { if (fromSettings(e)) { log.info('log folder opened'); await shell.openPath(log.dir); } return true; });
+ipcMain.handle('settings:printers', (e) => {
+  if (!fromSettings(e)) return false;
+  settingsWin.close();
+  openPrinters();
+  return true;
+});
+
+// ------------------------------------------------------------------ Printers window
+
+function openPrinters() {
+  if (alive(printersWin)) { printersWin.focus(); return; }
+  printersSession = printing.newSession(); // locked until the supervisor PIN is typed here
+  printersWin = new BrowserWindow({
+    parent: alive(cashier) ? cashier : undefined,
+    modal: alive(cashier),
+    width: 760,
+    height: 760,
+    minWidth: 560,
+    minHeight: 480,
+    minimizable: false,
+    autoHideMenuBar: true,
+    title: 'Printers',
+    icon: ICON,
+    show: false,
+    webPreferences: { preload: path.join(__dirname, 'preload-dialog.js'), contextIsolation: true, sandbox: true },
+  });
+  printersWin.once('ready-to-show', () => printersWin.show());
+  printersWin.on('closed', () => {
+    printersWin = null;
+    printersSession = null;
+  });
+  printersWin.loadFile(path.join(PAGES, 'printers.html'));
+}
+
+const fromPrinters = (e) => alive(printersWin) && e.sender === printersWin.webContents && printersSession;
+const wrap = (p) => p.then((result) => ({ ok: true, result }), (error) => ({ ok: false, error }));
+
+ipcMain.handle('printers:call', (e, method, args) => {
+  if (!fromPrinters(e)) return { ok: false, error: { code: 'denied', message: 'Not allowed.' } };
+  return wrap(printing.adminCall(printersSession, String(method), args));
+});
+// "Choose…" for a Bluetooth / USB / installed printer: the same pickers the POS uses.
+ipcMain.handle('printers:pick', (e, kind) => {
+  if (!fromPrinters(e) || !printersSession.unlocked) return { ok: false, error: { code: 'locked', message: 'Enter the supervisor PIN first.' } };
+  const usb = kind === 'usb';
+  return bridge.handle(usb ? 'usb.connect' : 'bt.connect', {})
+    .then((r) => ({ ok: true, result: { path: usb ? r.key : r.address, name: r.name } }),
+      (err) => ({ ok: false, error: { code: (err && err.code) || 'unreachable', message: (err && err.message) || String(err) } }));
+});
+ipcMain.handle('printers:export', async (e) => {
+  if (!fromPrinters(e) || !printersSession.unlocked) return { ok: false, error: { code: 'locked', message: 'Enter the supervisor PIN first.' } };
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  const r = await dialog.showSaveDialog(printersWin, {
+    title: 'Export print logs',
+    defaultPath: path.join(app.getPath('desktop'), `ultrapos-print-report-${stamp}.txt`),
+    filters: [{ name: 'Text', extensions: ['txt'] }],
+  });
+  if (r.canceled || !r.filePath) return { ok: true, result: null };
+  try {
+    fs.writeFileSync(r.filePath, printing.exportReport());
+    log.info(`print report exported to ${r.filePath}`);
+    shell.showItemInFolder(r.filePath);
+    return { ok: true, result: r.filePath };
+  } catch (err) {
+    return { ok: false, error: { code: 'unreachable', message: `Couldn't save the file: ${err.message}` } };
+  }
+});
+ipcMain.handle('printers:logs', async (e) => { if (fromPrinters(e)) await shell.openPath(log.dir); return true; });
 
 // ------------------------------------------------------------------ printer picker
 
@@ -415,9 +491,11 @@ function pick(title, items) {
       picker.resolve(null);
       if (alive(picker.win)) picker.win.destroy();
     }
+    // Over the Printers window when "Choose…" was pressed there, otherwise over the cashier.
+    const owner = alive(printersWin) ? printersWin : alive(cashier) ? cashier : null;
     const win = new BrowserWindow({
-      parent: alive(cashier) ? cashier : undefined,
-      modal: alive(cashier),
+      parent: owner || undefined,
+      modal: !!owner,
       width: 480,
       height: Math.min(600, 190 + items.length * 70),
       resizable: false,
@@ -467,6 +545,15 @@ ipcMain.on('native-call', async (e, id, method, argsJson) => {
   wc.executeJavaScript(js, true).catch(() => {});
 });
 
+// The queued-printing API (UltraPOSNative.printer). Same origin rule as native-call.
+ipcMain.handle('printer:call', async (e, method, args) => {
+  const wc = e.sender;
+  if (!alive(cashier) || wc !== cashier.webContents) return { ok: false, error: { code: 'denied', message: 'Not allowed.' } };
+  const frameUrl = (e.senderFrame && e.senderFrame.url) || wc.getURL();
+  if (!sameOrigin(frameUrl, settings().main_url)) return { ok: false, error: { code: 'denied', message: 'Printing is only available to the cashier site.' } };
+  return wrap(printing.cashierCall(String(method), args));
+});
+
 // ------------------------------------------------------------------ start
 
 function start() {
@@ -479,6 +566,15 @@ function start() {
     }),
     { version: app.getVersion() },
   );
+  printing = createPrinterService({
+    dir: app.getPath('userData'),
+    logDir: app.getPath('logs'),
+    sendSerial: (target, bytes) => bridge.sendBytes(target, bytes),
+    appLog: log,
+    version: app.getVersion(),
+  });
+  printing.onStatus((s) => { if (alive(cashier)) cashier.webContents.send('printer-status', s); });
+  printing.onJob((j) => { if (alive(cashier)) cashier.webContents.send('printer-job', j); });
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
   powerSaveBlocker.start('prevent-display-sleep');
   applyStartup();
@@ -499,4 +595,6 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.whenReady().then(start);
   app.on('window-all-closed', () => app.quit());
+  // A job mid-send stays 'sending' in the queue and is resent marked REPRINT on the next start.
+  app.on('will-quit', () => { if (printing) printing.close(); });
 }
