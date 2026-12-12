@@ -17,3 +17,8 @@ button.danger { color: var(--danger); border-color: transparent; }
 ul.pick { list-style: none; margin: 0; padding: 0; }
 ul.pick button { width: 100%; text-align: left; margin-bottom: 8px; padding: 12px 14px; }
 ul.pick small { display: block; color: var(--muted); }
+.zoom { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.zoom > button:not(.link) { min-width: 48px; font-size: 20px; font-weight: 600; padding: 4px 12px; }
+.zoom output { min-width: 56px; text-align: center; font-size: 18px; font-weight: 600; }
+.zoom .muted { flex-basis: 100%; margin: 0; }
+button:disabled { opacity: 0.4; cursor: default; }

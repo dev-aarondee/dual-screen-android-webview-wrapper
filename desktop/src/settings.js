@@ -8,7 +8,25 @@ const DEFAULTS = Object.freeze({
   customer_url: DEFAULT_CUSTOMER_URL,
   start_with_windows: true,
   fullscreen: true,
+  zoom: 100,
 });
+
+/** Cashier screen zoom, in percent: 50 to 200, in steps of 10. */
+const ZOOM_MIN = 50;
+const ZOOM_MAX = 200;
+const ZOOM_STEP = 10;
+
+function clampZoom(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULTS.zoom;
+  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(n / ZOOM_STEP) * ZOOM_STEP));
+}
+
+/** One step bigger (+1) or smaller (-1); 0 goes back to 100%. */
+function stepZoom(current, direction) {
+  if (!direction) return DEFAULTS.zoom;
+  return clampZoom(clampZoom(current) + Math.sign(direction) * ZOOM_STEP);
+}
 
 /** Fills gaps and drops junk so a hand-edited or old settings.json still works. */
 function clean(raw) {
@@ -18,6 +36,7 @@ function clean(raw) {
     customer_url: normalizeUrl(s.customer_url ?? DEFAULTS.customer_url),
     start_with_windows: typeof s.start_with_windows === 'boolean' ? s.start_with_windows : DEFAULTS.start_with_windows,
     fullscreen: typeof s.fullscreen === 'boolean' ? s.fullscreen : DEFAULTS.fullscreen,
+    zoom: s.zoom == null ? DEFAULTS.zoom : clampZoom(s.zoom),
   };
 }
 
@@ -42,4 +61,4 @@ function createStore(dir) {
   return { load, save, file };
 }
 
-module.exports = { DEFAULTS, clean, createStore };
+module.exports = { DEFAULTS, ZOOM_MIN, ZOOM_MAX, clean, clampZoom, stepZoom, createStore };

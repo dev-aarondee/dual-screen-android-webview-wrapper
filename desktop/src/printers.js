@@ -154,6 +154,17 @@ foreach ($p in $all) {
 }
 `;
 
+const LIST_PRINTER_PORTS_PS1 = String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+# One line per installed printer: name <TAB> port <TAB> the port's network address (if any).
+$tcp = @{}
+foreach ($t in @(Get-CimInstance Win32_TCPIPPrinterPort)) { $tcp[[string]$t.Name] = [string]$t.HostAddress }
+foreach ($p in @(Get-CimInstance Win32_Printer)) {
+  $port = [string]$p.PortName
+  @([string]$p.Name, $port, [string]$tcp[$port]) -join [char]9
+}
+`;
+
 function run(cmd, args, timeoutMs) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
@@ -229,6 +240,53 @@ function parseComPorts(text) {
   }
   const rank = { bluetooth: 0, serial: 1, 'bluetooth-incoming': 2 };
   return ports.filter((x) => x.kind !== 'bluetooth-incoming').sort((a, b) => rank[a.kind] - rank[b.kind]);
+}
+
+/**
+ * Parses LIST_PRINTER_PORTS_PS1 lines into Map(printer name → {port, host}). host is the network
+ * address of a TCP/IP or LPR port (e.g. 169.254.10.10); port is the Windows port (COM4, USB001…).
+ */
+function parsePrinterPorts(text) {
+  const map = new Map();
+  for (const line of String(text).split(/\r?\n/)) {
+    const [name = '', port = '', host = ''] = line.split('\t').map((x) => x.trim());
+    if (!name) continue;
+    const info = {};
+    if (port) info.port = port.replace(/:$/, '');
+    if (host) info.host = host;
+    map.set(name, info);
+  }
+  return map;
+}
+
+/** Parses `lpstat -v` ("device for NAME: socket://10.0.0.5:9100") the same way, for a Mac. */
+function parseLpstat(text) {
+  const map = new Map();
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = /^device for (.+?):\s*(\S+)/.exec(line.trim());
+    if (!m) continue;
+    let host = '';
+    try {
+      const u = new URL(m[2]);
+      if (/^(socket|ipp|ipps|lpd|http|https):$/.test(u.protocol)) host = u.hostname;
+    } catch {}
+    map.set(m[1], host ? { host, port: m[2] } : { port: m[2] });
+  }
+  return map;
+}
+
+let printerPortCache = null;
+/** Each installed printer's port. Briefly cached: PowerShell takes a second or two. Never fails. */
+async function listPrinterPorts() {
+  if (printerPortCache && Date.now() - printerPortCache.at < 60_000) return printerPortCache.map;
+  let map = new Map();
+  try {
+    map = IS_WIN
+      ? parsePrinterPorts(await powershell('list-printer-ports.ps1', LIST_PRINTER_PORTS_PS1, [], 20_000))
+      : parseLpstat(await run('lpstat', ['-v'], 5_000));
+  } catch {}
+  printerPortCache = { at: Date.now(), map };
+  return map;
 }
 
 async function listSerialPorts() {
@@ -508,8 +566,8 @@ async function serialWrite(port, bytes, { settleMs = 1500, retryDelayMs = 2000 }
 function createBackend({ getPrinters, pick }) {
   return {
     async listPrinters() {
-      const list = (await getPrinters()) || [];
-      return list.map((p) => ({ name: p.name, displayName: p.displayName || p.name, isDefault: !!p.isDefault }));
+      const [list, ports] = await Promise.all([getPrinters(), listPrinterPorts()]);
+      return (list || []).map((p) => ({ name: p.name, displayName: p.displayName || p.name, isDefault: !!p.isDefault, ...(ports.get(p.name) || {}) }));
     },
     listSerialPorts,
     listUsbDirect,
@@ -521,4 +579,4 @@ function createBackend({ getPrinters, pick }) {
   };
 }
 
-module.exports = { createBackend, parseComPorts, parseUsbDirect, serialWrite, serialWarm, SERIAL_IDLE_CLOSE_MS, explainSerialError, closeSerialSessions, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1, SERIAL_SESSION_PS1 };
+module.exports = { createBackend, parseComPorts, parseUsbDirect, parsePrinterPorts, parseLpstat, LIST_PRINTER_PORTS_PS1, serialWrite, serialWarm, SERIAL_IDLE_CLOSE_MS, explainSerialError, closeSerialSessions, RAW_PRINT_PS1, LIST_COM_PS1, USB_DIRECT_PS1, SERIAL_SESSION_PS1 };
