@@ -11,6 +11,7 @@ import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +27,7 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -41,6 +43,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.util.concurrent.Executors
 
 /**
  * Thin dual-screen shell for the Ultra POS web app.
@@ -50,11 +53,13 @@ import androidx.core.view.WindowInsetsControllerCompat
  * WebView inside an [android.app.Presentation]. Both WebViews live in the same process, so
  * same-origin localStorage / IndexedDB / BroadcastChannel are shared between the screens.
  *
- * Tap the top-left corner 5 times quickly to change the URLs on the terminal.
+ * Tap the top-left corner 5 times quickly to change the URLs and the cashier screen's zoom.
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var mainWebView: WebView
+    /** Holds [mainWebView] and zooms it (Settings → Screen size). */
+    private lateinit var zoomFrame: ZoomFrame
     private var printerBridge: NativePrinterBridge? = null
     /** Printing, exports, links, NFC, uploads, camera, location and share for the POS page. */
     private var webBridge: PosWebBridge? = null
@@ -69,6 +74,12 @@ class MainActivity : ComponentActivity() {
 
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Black-screen watchdog and store-server finder (see [checkCashierShowing]).
+    private val finderThread = Executors.newSingleThreadExecutor()
+    private var finding = false
+    private var lastRecoverAt = 0L
+    private val blankCheck = Runnable { checkCashierShowing() }
 
     // 5-tap hotspot state
     private var hotspotTapCount = 0
@@ -97,7 +108,11 @@ class MainActivity : ComponentActivity() {
         webBridge?.attach(mainWebView)
         // Bluetooth/USB receipt printing (WebView has no Web Bluetooth or WebUSB).
         printerBridge = NativePrinterBridge(this) { mainUrl() }.also { it.attach(mainWebView) }
-        setContentView(mainWebView)
+        zoomFrame = ZoomFrame(this).apply {
+            zoom = zoomPercent() / 100f
+            addView(mainWebView)
+        }
+        setContentView(zoomFrame)
         enterImmersive()
 
         // After Android recreates the app, load the page the cashier was on. (WebView.restoreState
@@ -137,6 +152,7 @@ class MainActivity : ComponentActivity() {
         webBridge?.onResume()
         maybePromptOverlayPermission()
         refreshPresentation()
+        armBlankCheck(BLANK_AFTER_FINISH_MS)
     }
 
     override fun onPause() {
@@ -160,6 +176,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         displayManager.unregisterDisplayListener(displayListener)
         mainHandler.removeCallbacksAndMessages(null)
+        finderThread.shutdownNow()
         urlDialog?.dismiss()
         urlDialog = null
         dismissPresentation()
@@ -212,9 +229,43 @@ class MainActivity : ComponentActivity() {
         val customerField = field(customerUrl()).apply {
             hint = "Blank = the cashier's store second screen"
         }
+        // Screen size: changes at once and is saved at once, so the cashier sees the result.
+        val zoomText = TextView(this).apply {
+            textSize = 20f
+            gravity = android.view.Gravity.CENTER
+            minWidth = (72 * resources.displayMetrics.density).toInt()
+        }
+        val zoomOut = Button(this).apply { text = "−"; textSize = 22f }
+        val zoomIn = Button(this).apply { text = "+"; textSize = 22f }
+        val zoomReset = Button(this).apply { text = "100%"; isAllCaps = false }
+        fun showZoom() {
+            val z = zoomPercent()
+            zoomText.text = "$z%"
+            zoomOut.isEnabled = z > ZOOM_MIN
+            zoomIn.isEnabled = z < ZOOM_MAX
+        }
+        fun changeZoom(direction: Int) {
+            setZoom(stepZoom(zoomPercent(), direction))
+            showZoom()
+        }
+        zoomOut.setOnClickListener { changeZoom(-1) }
+        zoomIn.setOnClickListener { changeZoom(1) }
+        zoomReset.setOnClickListener { changeZoom(0) }
+        showZoom()
+        val zoomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(zoomOut)
+            addView(zoomText)
+            addView(zoomIn)
+            addView(zoomReset)
+        }
+
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad / 2, pad, 0)
+            addView(label("Screen size (zoom) — cashier screen only, changes at once"))
+            addView(zoomRow)
             addView(label("Cashier screen URL (main_url)"))
             addView(mainField)
             addView(label("Customer screen URL (customer_url)"))
@@ -222,6 +273,31 @@ class MainActivity : ComponentActivity() {
             addView(label("Customer screen now: ${effectiveCustomerUrl().ifBlank { "(black until a store opens)" }}"))
             addView(label("Customer displays found: ${presentationDisplays().size}"))
         }
+
+        // The store PC got a new address (or the saved one has https://): look for it on this Wi-Fi.
+        form.addView(Button(this).apply {
+            text = "Find store server on this Wi-Fi"
+            isAllCaps = false
+            setOnClickListener { button ->
+                val typed = normalizeUrl(mainField.text.toString())
+                val btn = button as Button
+                btn.isEnabled = false
+                btn.text = "Searching this Wi-Fi…"
+                finderThread.execute {
+                    val found = ServerFinder.find(this@MainActivity, typed)
+                    mainHandler.post {
+                        btn.isEnabled = true
+                        btn.text = "Find store server on this Wi-Fi"
+                        if (found == null) {
+                            Toast.makeText(this@MainActivity, "No store server found. Check that the store PC is on and this terminal is on the same Wi-Fi.", Toast.LENGTH_LONG).show()
+                        } else {
+                            mainField.setText(ServerFinder.withOrigin(typed, found.origin))
+                            Toast.makeText(this@MainActivity, "Store server found: ${found.origin}. Tap Save & reload.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }, form.indexOfChild(mainField) + 1)
 
         // A kitchen tablet: open the kitchen display (Settings → Open kitchen display), then
         // make it the page the app always starts on.
@@ -242,7 +318,7 @@ class MainActivity : ComponentActivity() {
 
         urlDialog = AlertDialog.Builder(this)
             .setTitle("Screen URLs")
-            .setView(form)
+            .setView(android.widget.ScrollView(this).apply { addView(form) })
             .setPositiveButton("Save & reload") { _, _ ->
                 prefs.edit()
                     .putString(PREF_MAIN_URL, normalizeUrl(mainField.text.toString()))
@@ -428,8 +504,123 @@ class MainActivity : ComponentActivity() {
         this,
         onGone = { mainHandler.post { recoverCashier() } },
         chromeClient = webBridge?.chromeClient(),
-        onPageStarted = { webBridge?.onPageStarted() },
+        onPageStarted = { url ->
+            webBridge?.onPageStarted()
+            if (url?.startsWith("http") == true) armBlankCheck(STUCK_LOADING_MS)
+        },
+        onPageFinished = { url -> if (url?.startsWith("http") == true) armBlankCheck(BLANK_AFTER_FINISH_MS) },
+        onServerUnreachable = { recoverConnection("the store server didn't answer", blank = false) },
+        onLocalCertRejected = { url -> onLocalCertRejected(url) },
     ) { url -> onCashierUrlChanged(url) }
+
+    // ---------------------------------------------------------------- black-screen watchdog
+
+    private fun armBlankCheck(delayMs: Long) {
+        mainHandler.removeCallbacks(blankCheck)
+        mainHandler.postDelayed(blankCheck, delayMs)
+    }
+
+    /**
+     * Chill-Out 2026-12-09: the cashier screen stayed black although the store server was
+     * up, until "Save & reload". A page that never finishes, or finishes with nothing on it
+     * (a half-saved copy opened while the server was out of reach), is reloaded from the
+     * server here; a store server that moved is found first.
+     */
+    private fun checkCashierShowing() {
+        if (isFinishing || isDestroyed || !inForeground) return
+        val url = mainWebView.url ?: return
+        if (!url.startsWith("http")) return // our own "didn't open" page retries by itself
+        if (mainWebView.progress < 100) {
+            // Only a store PC on this Wi-Fi should answer this slowly; the cloud may just be slow.
+            if (ServerFinder.isLocalServerUrl(url)) recoverConnection("the page didn't finish loading", blank = true)
+            else armBlankCheck(STUCK_LOADING_MS)
+            return
+        }
+        mainWebView.evaluateJavascript(BLANK_PROBE) { result ->
+            if (result == "true") recoverConnection("the page is blank", blank = true)
+        }
+    }
+
+    /**
+     * Checks the saved server (and, for a store PC, looks for it on this Wi-Fi), then reopens
+     * the cashier's page from the server. [blank]: the screen shows nothing right now.
+     */
+    private fun recoverConnection(reason: String, blank: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (finding) return
+        if (now - lastRecoverAt < RECOVER_GAP_MS) {
+            // Checked a moment ago: look at the screen again once the gap is over.
+            if (blank) armBlankCheck(RECOVER_GAP_MS - (now - lastRecoverAt) + 1_000L)
+            return
+        }
+        val saved = mainUrl()
+        val local = ServerFinder.isLocalServerUrl(saved)
+        if (!local && !blank) return
+        if (!local && !hasInternet()) return // the cloud POS can't load anyway; its offline copy decides
+        finding = true
+        lastRecoverAt = now
+        Log.w(TAG, "Cashier screen: $reason; checking ${if (local) "the store server" else "the page"}")
+        val page = lastCashierUrl?.takeIf { isPosUrl(it) } ?: saved
+        finderThread.execute {
+            val found = if (local) ServerFinder.find(this, saved) else null
+            mainHandler.post {
+                finding = false
+                if (isFinishing || isDestroyed) return@post
+                when {
+                    local && found == null -> {
+                        Log.w(TAG, "No store server answers on this network")
+                        if (blank) {
+                            mainWebView.loadDataWithBaseURL(null, offlinePageHtml(page, false, "The store server isn't answering on this Wi-Fi. Check that the store PC is on."), "text/html", "utf-8", null)
+                        } else {
+                            armBlankCheck(BLANK_AFTER_FINISH_MS) // the saved copy may not show anything
+                        }
+                    }
+                    found != null && found.moved -> {
+                        val next = ServerFinder.withOrigin(page, found.origin)
+                        moveServer(found.origin)
+                        Toast.makeText(this, "Store server found at ${found.origin}", Toast.LENGTH_LONG).show()
+                        reloadFresh(next)
+                    }
+                    else -> reloadFresh(page)
+                }
+            }
+        }
+    }
+
+    /** Saves [origin] as the store server's address, keeping each screen's page. */
+    private fun moveServer(origin: String) {
+        val old = PosWebBridge.originOf(mainUrl())
+        val edit = prefs.edit().putString(PREF_MAIN_URL, ServerFinder.withOrigin(mainUrl(), origin))
+        val customer = customerUrl()
+        if (customer.isNotBlank() && PosWebBridge.originOf(customer) == old) {
+            edit.putString(PREF_CUSTOMER_URL, ServerFinder.withOrigin(customer, origin))
+        }
+        edit.apply()
+        lastCashierUrl = lastCashierUrl?.let { ServerFinder.withOrigin(it, origin) }
+        webBridge?.attach(mainWebView) // the trusted site changed
+        if (customer.isNotBlank()) customerPresentation?.load(effectiveCustomerUrl())
+    }
+
+    /** Opens [url] from the server, not from the copy saved on the terminal. */
+    private fun reloadFresh(url: String) {
+        mainWebView.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        mainWebView.loadUrl(url)
+    }
+
+    /**
+     * The store server's own certificate isn't trusted by the terminal, so an https:// store
+     * address shows a black page. The server answers http:// on the same port: use that.
+     */
+    private fun onLocalCertRejected(url: String) {
+        val saved = mainUrl()
+        if (PosWebBridge.originOf(url) != PosWebBridge.originOf(saved)) return
+        val origin = ServerFinder.httpOrigin(saved) ?: return
+        Log.w(TAG, "Store server certificate not trusted; switching to $origin")
+        val page = lastCashierUrl?.takeIf { isPosUrl(it) } ?: saved
+        moveServer(origin)
+        Toast.makeText(this, "Opening the store server over http ($origin)", Toast.LENGTH_LONG).show()
+        mainWebView.loadUrl(ServerFinder.withOrigin(page, origin))
+    }
 
     /**
      * The cashier page's renderer died (crash, or Android reclaimed it while the app was in the
@@ -444,9 +635,9 @@ class MainActivity : ComponentActivity() {
         mainWebView = createCashierWebView()
         printerBridge?.attach(mainWebView)
         webBridge?.attach(mainWebView)
-        setContentView(mainWebView)
+        destroyWebView(old) // also takes it out of zoomFrame
+        zoomFrame.addView(mainWebView)
         enterImmersive()
-        destroyWebView(old)
         mainWebView.loadUrl(url)
     }
 
@@ -456,7 +647,10 @@ class MainActivity : ComponentActivity() {
         customerScreen: Boolean = false,
         onGone: (() -> Unit)? = null,
         chromeClient: WebChromeClient? = null,
-        onPageStarted: (() -> Unit)? = null,
+        onPageStarted: ((String?) -> Unit)? = null,
+        onPageFinished: ((String?) -> Unit)? = null,
+        onServerUnreachable: (() -> Unit)? = null,
+        onLocalCertRejected: ((String) -> Unit)? = null,
         onUrlChanged: ((String) -> Unit)? = null,
     ): WebView = WebView(context).apply {
         layoutParams = ViewGroup.LayoutParams(
@@ -505,12 +699,24 @@ class MainActivity : ComponentActivity() {
                 if (fromSavedCopy && url != null && url.startsWith("http")) {
                     fromSavedCopy = false
                     view.settings.cacheMode = WebSettings.LOAD_DEFAULT // later loads get fresh pages again
+                } else if (view.settings.cacheMode == WebSettings.LOAD_NO_CACHE && url?.startsWith("http") == true) {
+                    view.settings.cacheMode = WebSettings.LOAD_DEFAULT // after a fresh reload
+                }
+                onPageFinished?.invoke(url)
+            }
+
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                handler.cancel() // never open a page whose certificate isn't trusted
+                val url = error.url ?: return
+                Log.w(TAG, "Certificate not trusted for $url (${error.primaryError})")
+                if (url.startsWith("https://") && ServerFinder.isLocalServerUrl(url)) {
+                    onLocalCertRejected?.invoke(url)
                 }
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                onPageStarted?.invoke()
+                onPageStarted?.invoke(url)
             }
 
             // Fires for full loads and SPA pushState navigations alike.
@@ -536,6 +742,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // The POS page didn't load: open the copy already saved on the terminal first.
                 // Only when there is none does the app show a message.
+                if (!customerScreen && ServerFinder.isLocalServerUrl(url)) onServerUnreachable?.invoke()
                 if (!fromSavedCopy) {
                     fromSavedCopy = true
                     view.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
@@ -619,6 +826,16 @@ class MainActivity : ComponentActivity() {
 
     private fun customerUrl(): String = prefs.getString(PREF_CUSTOMER_URL, null) ?: DEFAULT_CUSTOMER_URL
 
+    private fun zoomPercent(): Int = clampZoom(prefs.getInt(PREF_ZOOM, 100))
+
+    /** Saves the cashier screen's zoom and applies it at once. The customer screen stays at 100%. */
+    private fun setZoom(percent: Int) {
+        val z = clampZoom(percent)
+        prefs.edit().putInt(PREF_ZOOM, z).apply()
+        zoomFrame.zoom = z / 100f
+        Log.i(TAG, "Cashier zoom $z%")
+    }
+
     companion object {
         private const val TAG = "DualScreen"
 
@@ -626,6 +843,19 @@ class MainActivity : ComponentActivity() {
         const val PREF_MAIN_URL = "main_url"
         const val PREF_CUSTOMER_URL = "customer_url"
         private const val PREF_OVERLAY_DECLINED = "overlay_prompt_declined"
+        const val PREF_ZOOM = "zoom_percent"
+
+        /** Cashier screen zoom, in percent: 50 to 200, in steps of 10. */
+        const val ZOOM_MIN = 50
+        const val ZOOM_MAX = 200
+        private const val ZOOM_STEP = 10
+
+        fun clampZoom(percent: Int): Int =
+            (Math.round(percent / ZOOM_STEP.toFloat()) * ZOOM_STEP).coerceIn(ZOOM_MIN, ZOOM_MAX)
+
+        /** One step bigger (+1) or smaller (-1); 0 goes back to 100%. */
+        fun stepZoom(current: Int, direction: Int): Int =
+            if (direction == 0) 100 else clampZoom(clampZoom(current) + Integer.signum(direction) * ZOOM_STEP)
 
         const val DEFAULT_MAIN_URL = "https://system.caltiger.ai"
         /** Empty = follow the cashier's store (see [secondScreenUrlFor]). */
@@ -657,6 +887,17 @@ class MainActivity : ComponentActivity() {
         private const val HOTSPOT_WINDOW_MS = 3_000L
 
         private const val STATE_CASHIER_URL = "cashier_url"
+
+        /** A page still loading this long is stuck. */
+        private const val STUCK_LOADING_MS = 25_000L
+        /** A finished page still showing nothing this long is blank. */
+        private const val BLANK_AFTER_FINISH_MS = 8_000L
+        /** At most one server check / reload this often, so a server that's off isn't hammered. */
+        private const val RECOVER_GAP_MS = 30_000L
+        /** "true" when the page shows nothing: an empty React root, or a body with no text or pictures. */
+        const val BLANK_PROBE = "(function(){var b=document.body;if(!b)return true;" +
+            "var r=document.getElementById('root');if(r)return r.childElementCount===0;" +
+            "return b.innerText.trim().length===0&&!b.querySelector('img,svg,canvas,video,iframe,input,button')})()"
         private const val BLANK_PAGE = "<html><body style=\"margin:0;background:#000\"></body></html>"
 
         /** A JS string literal that is also safe inside an HTML <script>. */

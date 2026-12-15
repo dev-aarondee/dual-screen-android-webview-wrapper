@@ -8,9 +8,10 @@
  *    which work even when Windows says "Driver is unavailable". Installed-printer receipts
  *    are sent as raw ESC/POS through the printer's own Windows driver, so the driver stays
  *    and every other app can still use the printer. `key` = the Windows printer name.
- *  - "bluetooth" printers are paired Bluetooth printers. Windows shows them either as a
- *    COM port ("Standard Serial over Bluetooth link (COM5)") or as an installed printer;
- *    both are offered. `address` = "bt:<Bluetooth address>" for a paired printer's COM port
+ *  - "bluetooth" printers are paired Bluetooth printers. The picker offers only Bluetooth COM
+ *    ports (Windows device id BTHENUM\…, "Standard Serial over Bluetooth link (COM5)"): cable
+ *    COM ports and installed printers are left out, so staff can't pick the wrong thing. A printer
+ *    saved earlier as a cable port or an installed printer still prints. `address` = "bt:<Bluetooth address>" for a paired printer's COM port
  *    (Windows can move it to another COM number when it is paired again, so the port is looked
  *    up at print time), "COM5" for a cable port (or a printer saved by older versions), or the
  *    printer name.
@@ -51,6 +52,17 @@ function portOption(p) {
   }
   if (p.kind === 'serial') return { id: p.path, label: p.name || p.path, detail: `Cable serial port ${p.path} (not Bluetooth)` };
   return { id: p.path, label: p.name || p.path, detail: `Bluetooth / serial port ${p.path}` };
+}
+
+// A port the Bluetooth picker offers. Windows tells Bluetooth ports apart (kind 'bluetooth');
+// a Mac's /dev/cu.* ports carry no kind and are all offered.
+const pickableBtPort = (p) => p.kind === 'bluetooth' || !p.kind;
+
+/** "Installed printer · 169.254.10.10": the printer's port, so staff can see which one it is. */
+function installedDetail(p) {
+  const base = p.isDefault ? 'Windows default printer' : 'Installed printer';
+  const where = p.host || p.port;
+  return where ? `${base} · ${where}` : base;
 }
 
 /**
@@ -150,7 +162,7 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
       backend.listUsbDirect ? backend.listUsbDirect().catch(() => []) : [],
     ]);
     const options = [
-      ...printers.map((p) => ({ id: p.name, label: printerLabel(p), detail: p.isDefault ? 'Windows default printer' : 'Installed printer' })),
+      ...printers.map((p) => ({ id: p.name, label: printerLabel(p), detail: installedDetail(p) })),
       ...direct.map((p) => ({ id: p.key, label: p.name, detail: 'USB cable, printed directly (no driver needed)' })),
     ];
     const key = typeof args.key === 'string' ? args.key : '';
@@ -177,13 +189,17 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
       ports(true),
       backend.listPrinters().catch(() => []),
     ]);
-    const options = [
-      ...comPorts.map(portOption),
-      ...printers.filter((p) => !isVirtualPrinter(p)).map((p) => ({ id: p.name, label: printerLabel(p), detail: 'Installed printer' })),
+    // Only Bluetooth ports are offered; a printer saved earlier (a cable COM port or an installed
+    // printer, from older versions) is still recognised so it keeps printing.
+    const options = comPorts.filter(pickableBtPort).map(portOption);
+    const saved = [
+      ...options,
+      ...comPorts.filter((p) => !pickableBtPort(p)).map(portOption),
+      ...printers.filter((p) => !isVirtualPrinter(p)).map((p) => ({ id: p.name, label: printerLabel(p), detail: installedDetail(p) })),
     ];
     const address = typeof args.address === 'string' ? args.address : '';
     if (address) {
-      const found = options.find((o) => o.id === address);
+      const found = saved.find((o) => o.id === address);
       if (found) return { address, name: found.label };
       if (args.prompt === false) {
         if (isBtAddress(address)) throw new BridgeError('unreachable', NOT_PAIRED);
@@ -201,8 +217,18 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
 
   async function write(target, args) {
     if (!target) throw new BridgeError('unreachable', 'No printer chosen yet.');
-    const bytes = decode(args);
-    await serial(async () => {
+    await sendBytes(target, decode(args));
+    return {};
+  }
+
+  /**
+   * Sends bytes to a saved printer ("bt:<address>", "COM4", "usb:…" or a Windows printer name),
+   * one job at a time with every other print from this bridge. The print queue's backup printer
+   * goes through here too, so a queued receipt never interleaves with a direct one.
+   */
+  function sendBytes(target, bytes) {
+    if (!target) return Promise.reject(new BridgeError('unreachable', 'No printer chosen yet.'));
+    return serial(async () => {
       if (isBtAddress(target)) return (await serialTarget(target))(bytes);
       if (isSerial(target)) {
         try {
@@ -220,7 +246,6 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
       }
       return backend.rawPrint(target, bytes);
     });
-    return {};
   }
 
   /** Resolves with the result object, or rejects with a BridgeError. */
@@ -265,7 +290,7 @@ function createBridge(backend, { version = '0.0.0', platform = process.platform 
     }
   }
 
-  return { call, handle };
+  return { call, handle, sendBytes };
 }
 
 module.exports = { createBridge, BridgeError, isSerial, isBtAddress };

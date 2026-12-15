@@ -46,4 +46,16 @@ class UrlHelpersTest {
         assertEquals("http://x.test/a", MainActivity.normalizeUrl("http://x.test/a"))
         assertEquals("about:blank", MainActivity.normalizeUrl("about:blank"))
     }
+
+    @Test
+    fun zoomStaysBetween50And200InStepsOf10() {
+        assertEquals(50, MainActivity.clampZoom(10))
+        assertEquals(200, MainActivity.clampZoom(999))
+        assertEquals(120, MainActivity.clampZoom(124))
+        assertEquals(110, MainActivity.stepZoom(100, 1))
+        assertEquals(90, MainActivity.stepZoom(100, -1))
+        assertEquals(200, MainActivity.stepZoom(200, 1))
+        assertEquals(50, MainActivity.stepZoom(50, -1))
+        assertEquals(100, MainActivity.stepZoom(150, 0))
+    }
 }

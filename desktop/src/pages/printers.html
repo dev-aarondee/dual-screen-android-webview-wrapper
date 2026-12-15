@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>Printers</title>
+<link rel="stylesheet" href="dialog.css">
+<link rel="stylesheet" href="printers.css">
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1 id="title">Printers</h1>
+    <button type="button" id="lock" class="link" hidden>Lock</button>
+  </header>
+  <div id="banner" class="banner" role="alert" aria-live="polite" hidden></div>
+
+  <!-- Supervisor PIN -->
+  <section id="pinView" hidden>
+    <p id="pinHelp" class="lead"></p>
+    <form id="pinForm" class="pin">
+      <label for="pin" id="pinLabel">Supervisor PIN</label>
+      <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8" pattern="[0-9]*">
+      <div class="buttons"><button type="submit" class="primary" id="pinGo">Open</button></div>
+    </form>
+  </section>
+
+  <!-- Printers and recent jobs -->
+  <section id="listView" hidden>
+    <p class="lead">Receipts wait here until their printer takes them, then print in order. Nothing is lost while a printer is off.</p>
+    <div id="printers"></div>
+    <div class="buttons"><button type="button" id="add" class="primary">Add printer</button></div>
+    <h2>Recent print jobs</h2>
+    <div class="tablewrap"><table id="jobs"><thead><tr><th>When</th><th>Job</th><th>Printer</th><th>Status</th><th></th></tr></thead><tbody></tbody></table></div>
+    <p id="noJobs" class="muted" hidden>No print jobs yet. They show here as soon as the cashier prints.</p>
+    <div class="buttons">
+      <button type="button" id="export" class="link">Export logs…</button>
+      <button type="button" id="logs" class="link">Open log folder</button>
+      <span class="grow"></span>
+      <button type="button" id="changePin" class="link">Change PIN</button>
+    </div>
+    <p class="muted" id="version"></p>
+  </section>
+
+  <!-- Add / edit one printer -->
+  <section id="editView" hidden>
+    <form id="editForm" novalidate>
+      <fieldset>
+        <legend>Printer</legend>
+        <label for="name">Name</label>
+        <input id="name" type="text" maxlength="60" autocomplete="off" placeholder="Front counter">
+        <p class="muted">The cashier site picks printers by this name. <span id="idNote"></span></p>
+        <label>How it is connected</label>
+        <div class="cards" role="radiogroup" aria-label="How it is connected" id="kinds"></div>
+        <div id="mainFields"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Backup printer</legend>
+        <label class="check"><input id="useBackup" type="checkbox"> While this printer is offline, print on another one (marked "via backup")</label>
+        <div id="backupFields" hidden>
+          <label for="backupKind">Backup is</label>
+          <select id="backupKind"></select>
+          <div id="backupBox"></div>
+        </div>
+      </fieldset>
+      <p id="formError" class="error" role="alert" aria-live="polite" hidden></p>
+      <div class="buttons sticky">
+        <button type="button" id="remove" class="danger" hidden>Remove printer</button>
+        <span class="grow"></span>
+        <button type="button" id="cancel">Cancel</button>
+        <button type="submit" class="primary" id="saveBtn">Save printer</button>
+      </div>
+    </form>
+  </section>
+</main>
+<script src="printers-page.js"></script>
+</body>
+</html>

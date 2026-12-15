@@ -1,9 +1,9 @@
 'use strict';
-// For the app's own small windows (settings, printer picker). Never loaded into
+// For the app's own small windows (settings, printer picker, Printers). Never loaded into
 // a website.
 const { contextBridge, ipcRenderer } = require('electron');
 
-const CHANNELS = new Set(['settings:get', 'settings:save', 'settings:reload', 'settings:quit', 'settings:logs', 'picker:get', 'picker:done']);
+const CHANNELS = new Set(['settings:get', 'settings:save', 'settings:reload', 'settings:find', 'settings:quit', 'settings:logs', 'settings:zoom', 'settings:printers', 'picker:get', 'picker:done', 'printers:call', 'printers:pick', 'printers:export', 'printers:logs']);
 
 contextBridge.exposeInMainWorld('ultrapos', {
   invoke(channel, ...args) {

@@ -8,9 +8,10 @@ const path = require('path');
 
 const MAX_BYTES = 1024 * 1024;
 
-function createLog(dir) {
-  const file = path.join(dir, 'ultrapos.log');
-  const old = path.join(dir, 'ultrapos.old.log');
+/** name: 'ultrapos' (the app) or 'print' (every print attempt, from the print queue). */
+function createLog(dir, name = 'ultrapos') {
+  const file = path.join(dir, `${name}.log`);
+  const old = path.join(dir, `${name}.old.log`);
   function write(level, msg) {
     try {
       fs.mkdirSync(dir, { recursive: true });
@@ -20,7 +21,7 @@ function createLog(dir) {
       fs.appendFileSync(file, `${new Date().toISOString()} ${level} ${String(msg).replace(/\s+/g, ' ').slice(0, 2000)}\n`);
     } catch (_) { /* logging must never break the app */ }
   }
-  return { file, dir, info: (m) => write('INFO', m), error: (m) => write('ERROR', m) };
+  return { file, old, dir, info: (m) => write('INFO', m), error: (m) => write('ERROR', m) };
 }
 
 module.exports = { createLog, MAX_BYTES };
