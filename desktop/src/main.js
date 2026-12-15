@@ -31,6 +31,7 @@ const { createBridge } = require('./bridge');
 const { createBackend } = require('./printers');
 const { createLog } = require('./log');
 const { createPrinterService } = require('./printer-service');
+const { createUpdater } = require('./updater');
 
 if (process.env.ULTRAPOS_USER_DATA) app.setPath('userData', process.env.ULTRAPOS_USER_DATA);
 // Order sounds and the customer screen's videos play without a click first.
@@ -47,6 +48,7 @@ const BLANK = 'data:text/html;charset=utf-8,' + encodeURIComponent('<html><body 
 let store;
 let bridge;
 let printing = null;
+let updater = null;
 let printersWin = null;
 let printersSession = null;
 let cashier = null;
@@ -367,7 +369,7 @@ function openSettings() {
     parent: alive(cashier) ? cashier : undefined,
     modal: alive(cashier),
     width: 560,
-    height: 700,
+    height: Math.min(780, screen.getPrimaryDisplay().workAreaSize.height),
     resizable: false,
     minimizable: false,
     maximizable: false,
@@ -414,6 +416,33 @@ ipcMain.handle('settings:zoom', (e, direction) => (fromSettings(e) ? changeZoom(
 ipcMain.handle('settings:reload', (e) => { if (fromSettings(e)) reloadBothScreens(); return true; });
 ipcMain.handle('settings:quit', (e) => { if (fromSettings(e)) app.quit(); return true; });
 ipcMain.handle('settings:logs', async (e) => { if (fromSettings(e)) { log.info('log folder opened'); await shell.openPath(log.dir); } return true; });
+// "Update to latest version": check GitHub, download (reused if already downloaded), then run
+// the one-click installer silently; it closes this app and reopens the new version.
+function getUpdater() {
+  if (!updater) {
+    const dir = path.join(app.getPath('userData'), 'updates');
+    fs.mkdirSync(dir, { recursive: true });
+    updater = createUpdater({ currentVersion: app.getVersion(), tempDir: dir, log });
+  }
+  return updater;
+}
+ipcMain.handle('settings:update', async (e, step) => {
+  if (!fromSettings(e)) return null;
+  const u = getUpdater();
+  if (step === 'status') return u.status();
+  if (step === 'check') return u.check();
+  if (step === 'download') { u.download(); return u.status(); }
+  if (step === 'install') {
+    if (process.platform !== 'win32') return { ...u.status(), phase: 'error', error: 'Updates install on Windows only.' };
+    const run = u.takeInstaller();
+    if (!run) return u.status();
+    log.info(`update: running ${path.basename(run.file)} ${run.args.join(' ')}`);
+    require('child_process').spawn(run.file, run.args, { detached: true, stdio: 'ignore' }).unref();
+    setTimeout(() => app.quit(), 500);
+    return u.status();
+  }
+  return u.status();
+});
 ipcMain.handle('settings:printers', (e) => {
   if (!fromSettings(e)) return false;
   settingsWin.close();

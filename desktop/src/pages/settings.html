@@ -27,7 +27,12 @@
     </div>
     <label class="check"><input id="startup" type="checkbox"> Open Ultra POS when this computer starts</label>
     <label class="check"><input id="fullscreen" type="checkbox"> Cashier screen fills the whole monitor</label>
-    <p class="muted" id="version"></p>
+    <div class="update">
+      <span class="muted" id="version"></span>
+      <button type="button" id="update" class="link">Update to latest version</button>
+      <p class="muted" id="updateMsg" aria-live="polite"></p>
+      <progress id="updateBar" max="100" value="0" hidden></progress>
+    </div>
     <p><button type="button" id="printers" class="link">Printers…</button> <span class="muted">(LAN, Bluetooth and USB receipt printers, print queue; supervisor PIN)</span></p>
     <p><button type="button" id="logs" class="link">Open log folder</button> <span class="muted">(send ultrapos.log when something goes wrong)</span></p>
     <div class="buttons">

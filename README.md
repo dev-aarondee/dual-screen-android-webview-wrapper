@@ -31,6 +31,10 @@ reaches the terminal without a new APK.
 - **Screen size (zoom)** in the same dialog: **−** / **+** in steps of 10% (50% to 200%), **100%** to reset.
   It changes the cashier screen at once and is saved; the customer screen stays at 100%. The page
   reflows to fit, like a browser's zoom, so nothing is cut off at the bottom.
+- **Update to latest version** in the same dialog (1.0.15+): checks the [Releases](../../releases) page,
+  downloads the newest APK (a copy already downloaded is reused), and Android asks **Update this app?**.
+  The first time, Android asks to allow installing from Ultra POS: turn on **Allow from this source**,
+  go back and tap **Install** again. The app opens again by itself; settings are kept.
 - Full screen with no status or navigation bars, and the screen stays on. Back goes back in WebView
   history and never closes the app.
 - On first launch it asks for **Display over other apps**. With that permission on, the customer
@@ -129,6 +133,10 @@ because the installer isn't code-signed yet: click **More info → Run anyway**.
 - Tap or click the top-left corner 5 times, or press **Ctrl+Shift+U**, for **Screen URLs**,
   *Open when this computer starts*, full screen, **Screen size (zoom)** and **Quit**. Keys: **F11** full screen,
   **F5** reload, **Ctrl +** / **Ctrl −** / **Ctrl 0** zoom the cashier screen (the customer screen stays at 100%).
+- **Update to latest version** in Screen URLs (1.0.8+): checks the [Releases](../../releases) page,
+  downloads the newest installer (checked against GitHub's SHA-256; a copy already downloaded is
+  reused), closes the app, installs silently and opens it again. Queued receipts are kept.
+  PCs on 1.0.7 or older need 1.0.8 installed by hand once.
 - A log of failed loads, page crashes and print errors is kept at
   `%APPDATA%\Ultra POS\logs\ultrapos.log` (Screen URLs → **Open log folder**). It never holds
   receipt contents or anything staff type.

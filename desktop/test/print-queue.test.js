@@ -173,7 +173,13 @@ test('5. PC reboot with jobs still queued: they print after boot, in order', asy
   const before = setup({ dbPath, printers: [mainPrinter(port)] });
   before.mgr.enqueue({ jobId: 'a', printerId: 'main', data: b64('first') });
   before.mgr.enqueue({ jobId: 'b', printerId: 'main', data: b64('second') });
-  await sleep(150);
+  // Reboot between attempts, not mid-connect: a send cut off part-way is (rightly) a REPRINT, and
+  // a refused connection takes ~1 s on Windows, so a fixed sleep caught it mid-send there.
+  await waitFor(() => {
+    const raw = new DatabaseSync(dbPath);
+    try { return raw.prepare("SELECT COUNT(*) AS n FROM print_jobs WHERE status = 'pending' AND attempts > 0").get().n > 0
+      && raw.prepare("SELECT COUNT(*) AS n FROM print_jobs WHERE status = 'sending'").get().n === 0; } finally { raw.close(); }
+  }, 5000, 'a failed attempt, not mid-send');
   before.mgr.close();
 
   await srv.start(port);

@@ -77,6 +77,8 @@ class MainActivity : ComponentActivity() {
 
     // Black-screen watchdog and store-server finder (see [checkCashierShowing]).
     private val finderThread = Executors.newSingleThreadExecutor()
+    /** Settings → Update to latest version: check and download off the UI thread. */
+    private val updateThread = Executors.newSingleThreadExecutor()
     private var finding = false
     private var lastRecoverAt = 0L
     private val blankCheck = Runnable { checkCashierShowing() }
@@ -274,6 +276,60 @@ class MainActivity : ComponentActivity() {
             addView(label("Customer displays found: ${presentationDisplays().size}"))
         }
 
+        // Update to latest version: check GitHub → confirm → download (with progress) → Android's
+        // own "Update this app?" → the app reopens by itself (UpdateReceiver).
+        val updateStatus = label("")
+        val updateBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = android.view.View.GONE
+        }
+        val updateButton = Button(this).apply { isAllCaps = false }
+        fun showUpdate(st: AppUpdater.State) {
+            val v = st.latest?.version
+            val mb = { n: Long -> "${n / 1_048_576} MB" }
+            updateStatus.text = when (st.phase) {
+                AppUpdater.Phase.IDLE -> "Ultra POS for Android ${BuildConfig.VERSION_NAME}"
+                AppUpdater.Phase.CHECKING -> "Checking for a newer version…"
+                AppUpdater.Phase.CURRENT -> "You have the latest version (${BuildConfig.VERSION_NAME})."
+                AppUpdater.Phase.AVAILABLE -> "Version $v is available (this is ${BuildConfig.VERSION_NAME}). The app closes for a moment while it installs, then opens again. Settings are kept."
+                AppUpdater.Phase.DOWNLOADING -> if (st.total > 0) "Downloading $v… ${mb(st.received)} of ${mb(st.total)}" else "Downloading $v…"
+                AppUpdater.Phase.READY -> "Version $v is downloaded. Tap Install."
+                AppUpdater.Phase.INSTALLING -> "Installing $v. Tap Update when Android asks; the app opens again by itself."
+                AppUpdater.Phase.ERROR -> st.error ?: "The update did not work. Try again."
+            }
+            updateBar.visibility = if (st.phase == AppUpdater.Phase.DOWNLOADING) android.view.View.VISIBLE else android.view.View.GONE
+            if (st.total > 0) updateBar.progress = ((st.received * 100) / st.total).toInt()
+            updateButton.isEnabled = st.phase !in setOf(AppUpdater.Phase.CHECKING, AppUpdater.Phase.DOWNLOADING, AppUpdater.Phase.INSTALLING)
+            updateButton.text = when (st.phase) {
+                AppUpdater.Phase.AVAILABLE -> "Install $v now"
+                AppUpdater.Phase.READY -> "Install $v"
+                AppUpdater.Phase.ERROR -> "Try again"
+                AppUpdater.Phase.CHECKING -> "Checking…"
+                else -> "Update to latest version"
+            }
+        }
+        AppUpdater.listener = { st -> mainHandler.post { showUpdate(st) } }
+        val app = applicationContext
+        updateButton.setOnClickListener {
+            when (AppUpdater.state.phase) {
+                AppUpdater.Phase.AVAILABLE, AppUpdater.Phase.READY -> {
+                    // Android asks once to allow this app to install updates.
+                    if (!AppUpdater.ensureInstallAllowed(this)) {
+                        Toast.makeText(this, "Turn on \"Allow from this source\" for Ultra POS, come back, and tap Install again.", Toast.LENGTH_LONG).show()
+                    } else {
+                        updateThread.execute {
+                            if (AppUpdater.download(app).phase == AppUpdater.Phase.READY) AppUpdater.install(app)
+                        }
+                    }
+                }
+                else -> updateThread.execute { AppUpdater.check(BuildConfig.VERSION_NAME) }
+            }
+        }
+        showUpdate(AppUpdater.state)
+        form.addView(updateStatus)
+        form.addView(updateBar)
+        form.addView(updateButton)
+
         // The store PC got a new address (or the saved one has https://): look for it on this Wi-Fi.
         form.addView(Button(this).apply {
             text = "Find store server on this Wi-Fi"
@@ -328,7 +384,7 @@ class MainActivity : ComponentActivity() {
             }
             .setNeutralButton("Reload") { _, _ -> reloadBothScreens() }
             .setNegativeButton("Cancel", null)
-            .setOnDismissListener { enterImmersive(); urlDialog = null }
+            .setOnDismissListener { enterImmersive(); urlDialog = null; AppUpdater.listener = null }
             .show()
     }
 

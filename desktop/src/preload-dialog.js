@@ -3,7 +3,7 @@
 // a website.
 const { contextBridge, ipcRenderer } = require('electron');
 
-const CHANNELS = new Set(['settings:get', 'settings:save', 'settings:reload', 'settings:find', 'settings:quit', 'settings:logs', 'settings:zoom', 'settings:printers', 'picker:get', 'picker:done', 'printers:call', 'printers:pick', 'printers:export', 'printers:logs']);
+const CHANNELS = new Set(['settings:get', 'settings:save', 'settings:reload', 'settings:find', 'settings:quit', 'settings:logs', 'settings:zoom', 'settings:printers', 'settings:update', 'picker:get', 'picker:done', 'printers:call', 'printers:pick', 'printers:export', 'printers:logs']);
 
 contextBridge.exposeInMainWorld('ultrapos', {
   invoke(channel, ...args) {
