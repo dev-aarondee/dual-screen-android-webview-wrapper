@@ -16,6 +16,7 @@
  */
 const fs = require('fs');
 const os = require('os');
+const net = require('net');
 const path = require('path');
 const { createPrinterStore, validPin, TRANSPORTS } = require('./printer-config');
 const { createPrintManager } = require('./print-queue');
@@ -46,8 +47,13 @@ function problemWith(raw, label = 'printer') {
   if (!TRANSPORTS.includes(raw.transport)) return `Choose how the ${label} is connected.`;
   if (raw.transport === 'serial') {
     if (!String(raw.path || '').trim()) return `Choose the ${label}'s port (Bluetooth, USB or COM).`;
-  } else if (!String(raw.host || '').trim()) {
-    return `Type the ${label}'s IP address (for example 169.254.10.10).`;
+  } else {
+    const host = String(raw.host || '').trim();
+    if (!host) return `Type the ${label}'s IP address (for example 169.254.10.10).`;
+    // Digits and dots is meant as an IP address: each of the 4 parts is 0–255 (169.524.10.10 is a typo).
+    if (/^[\d.]+$/.test(host) && !net.isIPv4(host)) {
+      return `${host} is not an IP address: it needs 4 numbers from 0 to 255 with dots between, for example 169.254.10.10.`;
+    }
   }
   return '';
 }

@@ -112,6 +112,9 @@ test('saving: plain-word problems, ids from names, and an id never changes', asy
   const s = await unlocked(svc);
   await assert.rejects(svc.adminCall(s, 'save', { printer: { name: 'A', transport: 'lpr' } }), { message: /IP address/ });
   await assert.rejects(svc.adminCall(s, 'save', { printer: { name: 'A', transport: 'serial' } }), { message: /port/ });
+  await assert.rejects(svc.adminCall(s, 'save', { printer: { name: 'A', transport: 'lpr', host: '169.524.10.10' } }), { message: /not an IP address/ });
+  await assert.rejects(svc.adminCall(s, 'save', { printer: { name: 'A', transport: 'raw9100', host: '10.0.9' } }), { message: /not an IP address/ });
+  await assert.rejects(svc.adminCall(s, 'save', { printer: { name: 'A', transport: 'lpr', host: '1.2.3.4', fallback: { transport: 'raw9100', host: '10.0.0.300' } } }), { message: /not an IP address/ });
   await assert.rejects(svc.adminCall(s, 'save', { printer: { name: '', transport: 'raw9100', host: '10.0.0.9' } }), { message: /name/ });
   await assert.rejects(svc.adminCall(s, 'save', { printer: { name: 'A', transport: 'lpr', host: '1.2.3.4', fallback: { transport: 'serial' } } }), { message: /backup printer/ });
   const a = await svc.adminCall(s, 'save', { printer: { name: 'Kitchen 1', transport: 'raw9100', host: '10.0.0.9' } });
